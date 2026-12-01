@@ -1,0 +1,9 @@
+# The build directory is Cargo's default (`target/` here) unless CARGO_TARGET_DIR names another.
+
+# onnxruntime.lib in ort-lib is the DirectML build, which links these system libraries.
+[target.'cfg(windows)']
+rustflags = ["-l", "DirectML", "-l", "D3D12", "-l", "DXGI", "-l", "DXCORE", "-l", "dxguid"]
+
+[env]
+ORT_LIB_LOCATION = { value = "ort-lib", relative = true }
+ORT_SKIP_DOWNLOAD = "1"

@@ -1,0 +1,112 @@
+json.init	{"ustx":"name: test\n\u003C\u0026\u003E\u0027\u002B\u0060\u0022\\/ \u00E9 \u3042\uD83D\uDE00\u2028\u0001\u007F\t\r\b\f"}
+json.initResponse	{"apiVersion":"1.2"}
+json.updateUstx	{"ustx":"a"}
+json.layout	{"parts":[{"trackNo":0,"startMs":1200,"endMs":8400,"audioHash":"13507256038857166760"},{"trackNo":1,"startMs":0.1,"endMs":1234.5678,"audioHash":"1"}]}
+json.layoutEmpty	{"parts":[]}
+json.layoutResponse	{"missingAudios":["1","2"]}
+json.getAudio	{"hash":"42"}
+json.tracksV12	{"tracks":[{"name":"Lead","volume":-3,"pan":-20,"muted":false,"singer":"Test Singer","engine":"DIFFSINGER"},{"name":"Harmony","volume":0,"pan":15,"muted":true,"singer":"","engine":""}]}
+json.tracksV11	{"tracks":[{"name":"Lead","volume":-3.5,"pan":0,"muted":true}]}
+json.projectInfo	{"name":"my song","saved":true}
+json.playhead	{"positionMs":12500,"playing":false}
+json.bpm	{"bpm":137.5}
+json.empty	{}
+json.ok	{"success":true,"data":null,"error":null}
+json.okData	{"success":true,"data":{"apiVersion":"1.2"},"error":null}
+json.fail	{"success":false,"data":null,"error":"no such hash"}
+json.serverInfo	{"port":52341,"name":"OpenUtau Bridge (Track 1)","apiVersion":"1.2"}
+double.0	{"bpm":0}
+double.-0	{"bpm":-0}
+double.-3	{"bpm":-3}
+double.15	{"bpm":15}
+double.0.1	{"bpm":0.1}
+double.100000000000000	{"bpm":100000000000000}
+double.1000000000000000	{"bpm":1000000000000000}
+double.10000000000000000	{"bpm":10000000000000000}
+double.123456789012345.6	{"bpm":123456789012345.6}
+double.0.0001	{"bpm":0.0001}
+double.1E-05	{"bpm":1E-05}
+double.1E-07	{"bpm":1E-07}
+double.1.5E-05	{"bpm":1.5E-05}
+double.123456789.123456	{"bpm":123456789.123456}
+double.5E-324	{"bpm":5E-324}
+double.1.7976931348623157E+308	{"bpm":1.7976931348623157E+308}
+double.100.5	{"bpm":100.5}
+double.0.3333333333333333	{"bpm":0.3333333333333333}
+double.2.5E+20	{"bpm":2.5E+20}
+double.-1E+21	{"bpm":-1E+21}
+double.NaN	{"bpm":"NaN"}
+double.Infinity	{"bpm":"Infinity"}
+double.-Infinity	{"bpm":"-Infinity"}
+double.1E+300	{"bpm":1E+300}
+double.9007199254740992	{"bpm":9007199254740992}
+double.0.000123	{"bpm":0.000123}
+double.1E+17	{"bpm":1E+17}
+double.12345678901234568	{"bpm":12345678901234568}
+double.1.2345678901234568E+17	{"bpm":1.2345678901234568E+17}
+double.0.00125	{"bpm":0.00125}
+double.1E+17	{"bpm":1E+17}
+envelope.{"success":true,"data":{"apiVersion":"1.2"},"error":null}	success=True data={"apiVersion":"1.2"} error=<null>
+envelope.{"Success":true}	success=False data=<none> error=<null>
+envelope.{"success":true,"data":null}	success=True data=<none> error=<null>
+envelope.{"success":false,"error":"boom","extra":[1,2]}	success=False data=<none> error=boom
+envelope.{}	success=False data=<none> error=<null>
+envelope.null	NULL
+envelope.	EXC:JsonException
+envelope.{"success":"yes"}	EXC:JsonException
+playhead.{"positionMs":"NaN","playing":true}	NaN True
+playhead.{"positionMs":"Infinity"}	Infinity False
+playhead.{"positionMs":"-Infinity"}	-Infinity False
+playhead.{"positionMs":"12"}	EXC:JsonException
+playhead.{"positionMs":12,"playing":1}	EXC:JsonException
+playhead.{"positionMs":1e3}	1000 False
+serverInfo.{"port":52341,"name":"x","apiVersion":"1.2"}	52341 x 1.2
+serverInfo.{"port":"52341"}	EXC:JsonException
+serverInfo.{"port":1.5}	EXC:JsonException
+serverInfo.{"port":70000,"name":null}	70000 <null> 
+serverInfo.{"port": 	EXC:JsonException
+version.1.2	1.2
+version. 1.2	false
+version.1.2 	false
+version.+1.2	false
+version.01.02	1.2
+version.1.-2	false
+version.1.2.3	false
+version.１.２	false
+version.	false
+version.99999999999.1	false
+version.1.	false
+version..1	false
+hash.0	0
+hash.18446744073709551615	18446744073709551615
+hash.18446744073709551616	false
+hash.+1	false
+hash. 1	false
+hash.1 	false
+hash.00012	12
+hash.	false
+hash.١٢	false
+header.audio 1 2	1 2
+header.audio  1 2	false
+header.audio 1 2 	false
+header.audio 1 +2	false
+header.audio 1 02	1 2
+header.audio 1 2147483648	false
+header.audio 18446744073709551616 2	false
+header.audio 007 2	007 2
+header.audio 1 268435456	1 268435456
+ms.0	0
+ms.-25	0
+ms.1000	88200
+ms.500	44100
+ms.0.017	0
+ms.22.6757	1998
+ms.1234.5678	108888
+ms.0.0113	0
+hash.pcm	12033956788804169010
+hash.empty	17241709254077376921
+hash.ramp4096	1111936925623318180
+frameHeader	YXVkaW8gMTM1MDcyNTYwMzg4NTcxNjY3NjAgMzUyODAwMAo=
+client.answer	True {"missingAudios":["5"]}
+client.transcript	bm90aWZpY2F0aW9uOnVwZGF0ZVVzdHggeyJ1c3R4IjoibmFtZTogYVxuXHUzMDQyIn0Kbm90aWZpY2F0aW9uOnVwZGF0ZVRyYWNrcyB7InRyYWNrcyI6W3sibmFtZSI6IlQiLCJ2b2x1bWUiOi0zLCJwYW4iOjEwLCJtdXRlZCI6ZmFsc2UsInNpbmdlciI6IlMiLCJlbmdpbmUiOiJDTEFTU0lDIn1dfQpyZXF1ZXN0OjAwMDAwMDAwLTAwMDAtMDAwMC0wMDAwLTAwMDAwMDAwMDAwMDp1cGRhdGVQYXJ0TGF5b3V0IHsicGFydHMiOlt7InRyYWNrTm8iOjAsInN0YXJ0TXMiOjAsImVuZE1zIjo1MDAsImF1ZGlvSGFzaCI6IjUifV19CmNsb3NlCg==
+plugin.transcript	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

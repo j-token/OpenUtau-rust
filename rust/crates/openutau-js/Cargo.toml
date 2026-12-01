@@ -1,0 +1,15 @@
+[package]
+name = "openutau-js"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+openutau-core = { path = "../openutau-core" }
+anyhow.workspace = true
+log.workspace = true
+serde_yaml.workspace = true
+rquickjs = { version = "=0.14.0", default-features = false, features = ["std", "loader"] }
+
+[dev-dependencies]
+openutau-classic = { path = "../openutau-classic" }

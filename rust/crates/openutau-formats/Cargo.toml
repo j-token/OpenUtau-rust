@@ -1,0 +1,18 @@
+[package]
+name = "openutau-formats"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+openutau-core = { path = "../openutau-core" }
+openutau-classic = { path = "../openutau-classic" }
+anyhow.workspace = true
+log.workspace = true
+encoding_rs.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+indexmap = { version = "2", features = ["serde"] }
+roxmltree = "0.20"
+midly = "0.5"
+chardetng = "0.1"

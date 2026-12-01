@@ -1,0 +1,16 @@
+[package]
+name = "openutau-audio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+openutau-core = { path = "../openutau-core" }
+anyhow.workspace = true
+log.workspace = true
+parking_lot.workspace = true
+arc-swap = "1"
+cpal = "0.16"
+symphonia = { version = "0.6", default-features = false, features = ["aac", "aiff", "flac", "isomp4", "mp3", "ogg", "pcm", "vorbis", "wav"] }
+ogg = "0.8"
+opus = "0.4"

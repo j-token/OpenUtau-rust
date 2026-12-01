@@ -1,0 +1,44 @@
+[package]
+name = "openutau"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+build = "build.rs"
+
+[[bin]]
+name = "OpenUtau"
+path = "src/main.rs"
+
+[dependencies]
+openutau-core = { path = "../openutau-core" }
+openutau-doc = { path = "../openutau-doc" }
+openutau-formats = { path = "../openutau-formats" }
+openutau-classic = { path = "../openutau-classic" }
+openutau-phonemizers = { path = "../openutau-phonemizers" }
+openutau-ml = { path = "../openutau-ml" }
+openutau-js = { path = "../openutau-js" }
+openutau-diffsinger = { path = "../openutau-diffsinger" }
+openutau-vogen = { path = "../openutau-vogen" }
+openutau-enunu = { path = "../openutau-enunu" }
+openutau-voicevox = { path = "../openutau-voicevox" }
+openutau-render = { path = "../openutau-render" }
+openutau-audio = { path = "../openutau-audio" }
+openutau-expression-graph = { path = "../openutau-expression-graph" }
+parking_lot.workspace = true
+gpui.workspace = true
+futures = "0.3"
+anyhow.workspace = true
+log.workspace = true
+rfd = { version = "0.16", default-features = false }
+raw-window-handle = { version = "0.6", default-features = false }
+image = { version = "0.25", default-features = false }
+realfft = "3.5"
+unicode-linebreak = "0.1"
+encoding_rs.workspace = true
+zip = { version = "7", default-features = false, features = ["deflate"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[target.'cfg(target_os = "windows")'.build-dependencies]
+embed-resource = "3.0"
