@@ -43,6 +43,8 @@ fn initial_project() -> Option<UProject> {
 /// thread behind the splash, then the main window replaces it.
 fn main() {
     logging::init();
+    openutau_core::util::path_manager::PathManager::inst().copy_csharp_settings();
+    logging::apply_preferences();
     Application::new().with_assets(icons::Assets).run(|cx: &mut App| {
         let path_manager = openutau_core::util::path_manager::PathManager::inst();
         openutau_core::util::note_presets::load(&path_manager.note_presets_file_path());

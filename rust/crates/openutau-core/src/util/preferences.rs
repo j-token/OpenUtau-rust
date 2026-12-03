@@ -8,7 +8,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use crate::ustx::UMixFx;
 use crate::util::path_manager::PathManager;
 
-/// Field names, order and defaults follow the C# `SerializablePreferences`, so prefs.json files are shared.
+/// Field names, order and defaults follow the C# `SerializablePreferences`, so the C# prefs.json can be read.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "PascalCase")]
 pub struct SerializablePreferences {

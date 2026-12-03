@@ -213,7 +213,6 @@ fn emit(event: Arc<LogEvent>) {
 /// Installs the logger and the hook that logs panics, like the original's handler of
 /// unhandled exceptions.
 pub fn init() {
-    SINK.lock().reversed = openutau_core::util::preferences::get().reverse_log_order;
     if log::set_boxed_logger(Box::new(Logger { file: Mutex::new(None) })).is_err() {
         return;
     }
@@ -223,6 +222,16 @@ pub fn init() {
         log::error!("Unhandled exception\n{info}");
         previous(info);
     }));
+}
+
+/// Applies `ReverseLogOrder`, read only after `init` so that startup can copy prefs first.
+pub fn apply_preferences() {
+    let reversed = openutau_core::util::preferences::get().reverse_log_order;
+    let mut sink = SINK.lock();
+    if sink.reversed != reversed {
+        sink.events.reverse();
+        sink.reversed = reversed;
+    }
 }
 
 /// `DeveloperViewModel.Attach`: every level reaches the sink until [`detach`], and the
