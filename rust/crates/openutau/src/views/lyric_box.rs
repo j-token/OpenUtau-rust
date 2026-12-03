@@ -2,8 +2,6 @@
 //! click or Enter, with the singer's alias suggestions under it. Enter commits the lyric with
 //! `ChangeNoteLyricCommand`, Escape cancels, and Tab or Shift+Tab commits and moves to the next
 //! or previous note.
-//!
-//! Text entry takes the typed characters of key events, so IME composition is not supported.
 
 use gpui::Corners;
 use openutau_core::ustx::{NoteId, UNote, UProject, UVoicePart};
@@ -29,6 +27,8 @@ const SOURCE_SIZE: f32 = 10.0;
 const MAX_SUGGESTIONS: usize = 32;
 const LIST_MAX_HEIGHT: f32 = 240.0;
 const FONT_SIZE: f32 = 12.0;
+/// How far above the bottom of the text line the composition's underline sits.
+const UNDERLINE_RISE: f32 = 2.0;
 /// `BoxShadow="0 0 5 1 #3F000000"`.
 const SHADOW: (f32, f32, u32) = (5.0, 1.0, 0x0000003F);
 
@@ -203,7 +203,40 @@ pub fn suggestion_at(lyric_box: &LyricBox, notes: Rect, x: f32, y: f32) -> Optio
     (index < lyric_box.suggestions.len()).then_some(index)
 }
 
-pub fn paint(draw: &mut DrawList, lyric_box: &LyricBox, notes: Rect, theme: &Theme, strings: &Strings, measure: &dyn Fn(&str, f32) -> f32) {
+fn field(notes: Rect) -> Rect {
+    let (x, y) = box_origin(notes);
+    Rect::new(x, y + TIPS_HEIGHT, WIDTH, BOX_HEIGHT)
+}
+
+/// The committed text the field shows: none while an input method composes over the whole
+/// selected text, which the composition replaces.
+fn shown_text<'a>(lyric_box: &'a LyricBox, preedit: Option<&str>) -> &'a str {
+    if lyric_box.all_selected && preedit.is_some() {
+        ""
+    } else {
+        &lyric_box.text
+    }
+}
+
+/// The caret after the text and `preedit`, where the input method puts its candidate window.
+pub fn caret_bounds(lyric_box: &LyricBox, notes: Rect, preedit: Option<&str>, measure: &dyn Fn(&str, f32) -> f32) -> Rect {
+    let field = field(notes);
+    let text_x = field.x + BOX_BORDER + BOX_PADDING.0;
+    let width = measure(shown_text(lyric_box, preedit), FONT_SIZE) + preedit.map_or(0.0, |preedit| measure(preedit, FONT_SIZE));
+    Rect::new(text_x + width, field.y + CARET_INSET, 1.0, BOX_HEIGHT - 2.0 * CARET_INSET)
+}
+
+/// `preedit` is the input method's composition, underlined at the caret as `TextPresenter`
+/// draws `PreeditText`.
+pub fn paint(
+    draw: &mut DrawList,
+    lyric_box: &LyricBox,
+    preedit: Option<&str>,
+    notes: Rect,
+    theme: &Theme,
+    strings: &Strings,
+    measure: &dyn Fn(&str, f32) -> f32,
+) {
     let mut layer = Layer::default();
     let whole = bounds(lyric_box, notes);
     let (x, y) = (whole.x, whole.y);
@@ -222,7 +255,7 @@ pub fn paint(draw: &mut DrawList, lyric_box: &LyricBox, notes: Rect, theme: &The
         layer.text(x + ((WIDTH - measure(alias_tip, FONT_SIZE)) / 2.0).round(), tips_top, alias_tip, FONT_SIZE, theme.foreground);
     }
 
-    let field = Rect::new(x, y + TIPS_HEIGHT, WIDTH, BOX_HEIGHT);
+    let field = field(notes);
     layer.ops.push(DrawOp::Quad {
         rect: field,
         color: theme.background,
@@ -231,14 +264,22 @@ pub fn paint(draw: &mut DrawList, lyric_box: &LyricBox, notes: Rect, theme: &The
     });
     let text_x = field.x + BOX_BORDER + BOX_PADDING.0;
     let field_text_top = text_top(field.y, BOX_HEIGHT);
-    let text_width = measure(&lyric_box.text, FONT_SIZE);
     let line = |x: f32, width: f32| Rect::new(x, field.y + CARET_INSET, width, BOX_HEIGHT - 2.0 * CARET_INSET);
-    if lyric_box.all_selected && !lyric_box.text.is_empty() {
-        layer.rect(line(text_x, text_width), theme.system_accent);
+    if lyric_box.all_selected && !lyric_box.text.is_empty() && preedit.is_none() {
+        layer.rect(line(text_x, measure(&lyric_box.text, FONT_SIZE)), theme.system_accent);
         layer.text(text_x, field_text_top, lyric_box.text.clone(), FONT_SIZE, crate::theme::white());
     } else {
-        layer.text(text_x, field_text_top, lyric_box.text.clone(), FONT_SIZE, theme.foreground);
-        layer.rect(line(text_x + text_width, 1.0), theme.foreground);
+        let text = shown_text(lyric_box, preedit);
+        let text_width = measure(text, FONT_SIZE);
+        layer.text(text_x, field_text_top, text.to_string(), FONT_SIZE, theme.foreground);
+        let mut caret_x = text_x + text_width;
+        if let Some(preedit) = preedit {
+            let preedit_width = measure(preedit, FONT_SIZE);
+            layer.text(caret_x, field_text_top, preedit.to_string(), FONT_SIZE, theme.foreground);
+            layer.rect(Rect::new(caret_x, field_text_top + line_height(FONT_SIZE) - UNDERLINE_RISE, preedit_width, 1.0), theme.foreground);
+            caret_x += preedit_width;
+        }
+        layer.rect(line(caret_x, 1.0), theme.foreground);
     }
 
     let list_top = field.y + BOX_HEIGHT;

@@ -17,10 +17,10 @@ use openutau_audio::audio::{AudioOutput, AudioOutputDevice, CpalAudioOutput, Dum
 use openutau_audio::format::{open_file as open_sound_file, write_wav16_from_provider, WaveFile};
 use openutau_audio::sample_provider::SampleProvider;
 use openutau_audio::signal_chain::{
-    metronome_gain, DelayedTone, ExportAdapter, FaderControl, MasterAdapter, MasterStatus, MetronomeEngine, MixPlanner, PcmPlacement,
-    PlaybackMix, SignalSource, SineGenerator,
+    metronome_gain, DelayedTone, ExportAdapter, FaderControl, LiveMixFx, MasterAdapter, MasterStatus, MetronomeEngine, MixPlanner,
+    PcmPlacement, PlaybackMix, SignalSource, SineGenerator,
 };
-use openutau_core::ustx::{PartId, UProject};
+use openutau_core::ustx::{PartId, UMixFx, UProject};
 use openutau_core::util::path_manager::PathManager;
 use openutau_core::util::pre_render_hold::{set_pre_render_gate, PreRenderGate};
 use openutau_core::util::preferences;
@@ -194,6 +194,7 @@ struct Session {
     master: Arc<MasterStatus>,
     master_exhausted: Arc<AtomicBool>,
     faders: Vec<(usize, Arc<FaderControl>)>,
+    live_fx: Vec<(usize, Arc<LiveMixFx>)>,
 }
 
 struct Transport {
@@ -368,6 +369,10 @@ impl SampleProvider for MetronomePreview {
         buffer.len()
     }
 }
+
+/// `PlaybackManager.toneGenerator`: the piano keys' tones, mixed by the editing mix.
+static TONE_GENERATOR: std::sync::LazyLock<openutau_audio::signal_chain::SharedToneGenerator> =
+    std::sync::LazyLock::new(Default::default);
 
 fn end_tick_option(end_tick: i32) -> Option<i32> {
     (end_tick != -1).then_some(end_tick)
@@ -601,7 +606,7 @@ impl PlaybackManager {
         adapter.hold_when_unready = !self.loop_playback();
         let start_ms = project.time_axis.tick_pos_to_ms_pos(tick as f64);
         adapter.set_position((start_ms * SAMPLE_RATE / 1000.0) as i32 * 2);
-        let session = Session { master: adapter.status(), master_exhausted, faders: mixdown.faders };
+        let session = Session { master: adapter.status(), master_exhausted, faders: mixdown.faders, live_fx: mixdown.live_fx };
         self.start_playback(&project, start_ms, adapter, session, generation);
         self.events.waveform_ready();
     }
@@ -723,6 +728,14 @@ impl PlaybackManager {
         if let Some(session) = &self.transport.lock().session {
             if let Some((_, fader)) = session.faders.iter().find(|(no, _)| *no == track_no) {
                 fader.set_pan(pan as f32);
+            }
+        }
+    }
+
+    fn set_track_mix_fx(&self, track_no: usize, fx: Option<UMixFx>) {
+        if let Some(session) = &self.transport.lock().session {
+            if let Some((_, live)) = session.live_fx.iter().find(|(no, _)| *no == track_no) {
+                live.set(fx);
             }
         }
     }
@@ -1030,6 +1043,8 @@ struct Inbox {
     status_changed: bool,
     phrase_blocks: PhraseBlocks,
     phrase_blocks_changed: bool,
+    /// `VoiceColorRemappingNotification`s for the main window, as `(track_no, validate)`.
+    voice_color_remappings: Vec<(i32, bool)>,
 }
 
 /// The playback side of the main window. It subscribes to the document as the original's
@@ -1135,6 +1150,7 @@ fn on_doc_event(manager: &PlaybackManager, inbox: &mut Inbox, event: &DocEvent, 
         Notification::ErrorMessage { message, error } => {
             log::error!("{message} {}", error.as_deref().unwrap_or(""));
         }
+        Notification::VoiceColorRemapping { track_no, validate } => inbox.voice_color_remappings.push((*track_no, *validate)),
         _ => {}
     }
 }
@@ -1222,6 +1238,11 @@ impl Playback {
         std::mem::take(&mut *self.manager.events.error_dialogs.lock())
     }
 
+    /// The voice color remapping requests sent since the last call, oldest first.
+    pub fn take_voice_color_remappings(&self) -> Vec<(i32, bool)> {
+        std::mem::take(&mut self.inbox.borrow_mut().voice_color_remappings)
+    }
+
     /// The render status of each voice part's phrases, for the tracks view.
     pub fn phrase_blocks(&self) -> std::cell::Ref<'_, PhraseBlocks> {
         std::cell::Ref::map(self.inbox.borrow(), |inbox| &inbox.phrase_blocks)
@@ -1301,6 +1322,12 @@ impl Playback {
         self.manager.stop_playback();
     }
 
+    /// The Mix-FX dialog's live preview: the playing mix of `track_no` follows `fx` until
+    /// playback restarts from the project's own settings.
+    pub fn set_track_mix_fx(&self, track_no: usize, fx: Option<UMixFx>) {
+        self.manager.set_track_mix_fx(track_no, fx);
+    }
+
     pub fn output_devices(&self) -> Vec<AudioOutputDevice> {
         self.manager.output_devices()
     }
@@ -1321,6 +1348,20 @@ impl Playback {
         self.manager.play_metronome_click();
     }
 
+    /// `PlayTone`: starts the tone, and the editing mix when nothing plays.
+    pub fn play_tone(&self, freq: f64) {
+        TONE_GENERATOR.0.lock().start_tone(freq);
+        if !self.manager.output_active() {
+            let editing_mix = MasterAdapter::new(Box::new(TONE_GENERATOR.clone()), f64::INFINITY);
+            self.manager.play_preview(Box::new(editing_mix));
+        }
+    }
+
+    /// `EndTone`.
+    pub fn end_tone(&self, freq: f64) {
+        TONE_GENERATOR.0.lock().end_tone(freq);
+    }
+
     pub fn play_file(&self, path: &Path) {
         self.manager.play_file(path);
     }
@@ -1333,6 +1374,11 @@ impl Playback {
     /// Export > WAV: one file per unmuted track; `end_tick` -1 exports the whole project.
     pub fn export_tracks(&self, doc: &DocManager, path: PathBuf, start_tick: i32, end_tick: i32) {
         self.manager.export_tracks(Arc::new(doc.project().clone()), path, start_tick, end_tick);
+    }
+
+    /// Where rendered phrases are published; the DAW bridge serves their audio from it.
+    pub fn planner(&self) -> Arc<MixPlanner> {
+        self.manager.planner.clone()
     }
 
     /// Bumped whenever rendered audio was published; a waveform view repaints when it changes.

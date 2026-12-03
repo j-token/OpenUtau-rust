@@ -67,6 +67,7 @@ pub fn validate_render_settings(track: &mut UTrack) {
     if let Some(validate) = RENDER_SETTINGS_VALIDATOR.get() {
         validate(track);
     }
+    track.render_settings_validated = true;
 }
 
 pub struct NoHooks;

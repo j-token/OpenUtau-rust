@@ -11,6 +11,7 @@ use gpui::{
 use super::text_box::{TextBox, TextBoxKey};
 use super::widgets::{button, Look};
 use super::{DialogOptions, Placement};
+use crate::theme::UiFont;
 
 const WIDTH: f32 = 320.0;
 const DEFAULT_HEIGHT: f32 = 120.0;
@@ -36,7 +37,19 @@ pub struct TypeInOptions<'a> {
     pub height: Option<f32>,
 }
 
+/// Opens with the text selected, as the dialog selects it when shown.
 pub fn open(owner: &Window, cx: &mut App, look: Look, options: TypeInOptions, on_finish: OnFinish) {
+    open_selected(owner, cx, look, options, on_finish, true);
+}
+
+/// For the main window's menu: on the original, the menu takes the focus back as it closes
+/// (`OnMainMenuClosed`), and the text box drops its selection with the focus, leaving the
+/// caret before the text.
+pub fn open_from_main_menu(owner: &Window, cx: &mut App, look: Look, options: TypeInOptions, on_finish: OnFinish) {
+    open_selected(owner, cx, look, options, on_finish, false);
+}
+
+fn open_selected(owner: &Window, cx: &mut App, look: Look, options: TypeInOptions, on_finish: OnFinish, selected: bool) {
     let height = options.height.unwrap_or(DEFAULT_HEIGHT);
     let prompt = options.prompt.map(str::to_string);
     let text = options.text.to_string();
@@ -44,7 +57,12 @@ pub fn open(owner: &Window, cx: &mut App, look: Look, options: TypeInOptions, on
     super::open_dialog(owner, cx, dialog, move |window, cx| {
         let focus = cx.focus_handle();
         window.focus(&focus);
-        TypeInDialog { look, prompt, text_box: TextBox::new(&text), focus, on_finish: Some(on_finish) }
+        let mut text_box = TextBox::new(&text);
+        if selected {
+            text_box.select_all();
+        }
+        text_box.focused = true;
+        TypeInDialog { look, prompt, text_box, focus, on_finish: Some(on_finish) }
     });
 }
 
@@ -168,7 +186,7 @@ impl Render for TypeInDialog {
             .size_full()
             .bg(theme.background)
             .text_color(theme.foreground)
-            .font_family(look.family)
+            .ui_font(look.family)
             .text_size(px(12.0))
             .flex()
             .flex_col()

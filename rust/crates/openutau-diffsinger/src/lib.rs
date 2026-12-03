@@ -8,6 +8,7 @@ pub mod phonemizer;
 pub mod pitch;
 pub mod renderer;
 pub mod retake;
+pub mod script;
 pub mod singer;
 pub mod speaker;
 pub mod tensor;

@@ -9,15 +9,17 @@ use std::rc::Rc;
 
 use anyhow::Result;
 use encoding_rs::{Encoding, BIG5, EUC_KR, GBK, MACINTOSH, SHIFT_JIS, UTF_8, WINDOWS_1252};
-use gpui::{anchored, deferred, div, prelude::*, px, AnyElement, App, Context, SharedString, Window};
+use gpui::{div, prelude::*, px, App, Context, SharedString, Window};
 use openutau_classic::installer::VoicebankInstaller;
 use openutau_classic::text;
 use openutau_classic::voicebank_config::VoicebankConfig;
 use openutau_core::util::path_manager::PathManager;
 use openutau_doc::{DocSender, Notification};
 
-use super::widgets::{button, combo_box, combo_drop_down, label, row_label, BoundsCell, ClickHandler, Look, FONT_SIZE};
+use super::drop_down::{self, DropDown};
+use super::widgets::{button, combo_box, label, row_label, BoundsCell, ClickHandler, Look, FONT_SIZE};
 use super::{DialogOptions, Placement};
+use crate::theme::UiFont;
 
 const WIDTH: f32 = 600.0;
 const HEIGHT: f32 = 400.0;
@@ -252,7 +254,7 @@ impl SingerSetupDialog {
         combo_box("combo", &text, true, &self.look, self.combo_probe.clone(), on_click).w(px(COMBO_WIDTH))
     }
 
-    fn render_popup(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn drop_down(&self, window: &Window, cx: &mut Context<Self>) -> Option<DropDown> {
         let combo = self.popup?;
         let bounds = self.combo_probe.get()?;
         let (items, selected) = self.combo_items(combo);
@@ -263,8 +265,8 @@ impl SingerSetupDialog {
                 cx.notify();
             });
         });
-        let list = combo_drop_down(&items, selected, f32::from(bounds.size.width), &self.look, on_select);
-        Some(deferred(anchored().position(bounds.bottom_left()).child(list)).with_priority(1).into_any_element())
+        let on_dismiss = drop_down::on_dismiss(cx, |this: &mut Self| this.popup = None);
+        Some(drop_down::combo_list(window, bounds, items, selected, drop_down::MAX_HEIGHT, self.look, on_select, on_dismiss))
     }
 
     /// The top row: a prompt and the step's encoding combo box, at the right.
@@ -323,8 +325,11 @@ impl SingerSetupDialog {
             cx.notify();
         }));
         let install: ClickHandler = Box::new(cx.listener(|this, _, window, _| this.install(window)));
+        // Ids per page: a button under the pointer keeps the pressed look of the click that
+        // turned the page when the next page has a button with the same id.
+        let step = self.step;
         let finish = if self.step == 0 || (self.step == 1 && self.missing_info) {
-            button("next", look.get("singersetup.next"), true, look, next(cx))
+            button(format!("next-{step}"), look.get("singersetup.next"), true, look, next(cx))
         } else {
             button("install", look.get("singersetup.install"), true, look, install)
         };
@@ -338,7 +343,7 @@ impl SingerSetupDialog {
             .p(px(MARGIN))
             .flex()
             .justify_between()
-            .child(if self.step > 0 { button("back", look.get("singersetup.back"), true, look, back).into_any_element() } else { div().into_any_element() })
+            .child(if self.step > 0 { button(format!("back-{step}"), look.get("singersetup.back"), true, look, back).into_any_element() } else { div().into_any_element() })
             .child(right)
     }
 
@@ -355,7 +360,9 @@ impl SingerSetupDialog {
 }
 
 impl Render for SingerSetupDialog {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let drop_down = self.drop_down(window, cx);
+        drop_down::sync(window, cx, drop_down);
         let look = self.look;
         let theme = look.theme;
         let page = div().size_full().flex().flex_col();
@@ -382,7 +389,7 @@ impl Render for SingerSetupDialog {
             .size_full()
             .bg(theme.background)
             .text_color(theme.foreground)
-            .font_family(look.family)
+            .ui_font(look.family)
             .text_size(px(FONT_SIZE))
             .on_mouse_down(
                 gpui::MouseButton::Left,
@@ -393,7 +400,6 @@ impl Render for SingerSetupDialog {
                 }),
             )
             .child(page)
-            .children(self.render_popup(cx))
     }
 }
 

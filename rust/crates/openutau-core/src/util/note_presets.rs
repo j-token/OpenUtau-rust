@@ -179,7 +179,7 @@ pub fn set(presets: NotePresets) {
 /// Loads presets from disk; a missing file gets the built-in presets and is written back.
 pub fn load(path: &Path) {
     let presets = match std::fs::read_to_string(path) {
-        Ok(text) => serde_json::from_str(&text).unwrap_or_else(|e| {
+        Ok(text) => serde_json::from_str(text.strip_prefix('\u{feff}').unwrap_or(&text)).unwrap_or_else(|e| {
             log::error!("Failed to load note presets: {e}");
             NotePresets::default()
         }),
@@ -197,9 +197,9 @@ pub fn save(path: &Path) {
 }
 
 fn save_to(path: &Path, presets: &NotePresets) {
-    match serde_json::to_string_pretty(presets) {
+    match serde_json::to_string(presets) {
         Ok(text) => {
-            if let Err(e) = std::fs::write(path, text) {
+            if let Err(e) = super::write_utf8_with_bom(path, &text) {
                 log::error!("Failed to save note presets: {e}");
             }
         }

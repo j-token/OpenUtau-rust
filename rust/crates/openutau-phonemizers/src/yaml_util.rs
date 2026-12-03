@@ -43,11 +43,7 @@ pub fn get_f64(value: &Value, key: &str) -> Option<f64> {
 pub fn get_bool(value: &Value, key: &str) -> Option<bool> {
     match get(value, key)? {
         Value::Bool(b) => Some(*b),
-        other => match scalar(other)?.to_ascii_lowercase().as_str() {
-            "true" => Some(true),
-            "false" => Some(false),
-            _ => None,
-        },
+        other => openutau_core::util::yaml_bool::parse(&scalar(other)?),
     }
 }
 

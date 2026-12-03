@@ -13,7 +13,7 @@ use openutau_doc::DocManager;
 
 use crate::render_status::PhraseBlocks;
 use crate::state::{ticks_per_line, PlaybackState, TracksViewModel};
-use crate::theme::{argb, font_size, hsla, line_height, white, Theme};
+use crate::theme::{argb, font_size, hsla, kerned_font, line_height, white, Theme};
 
 #[derive(Clone, Copy, Debug)]
 pub struct Rect {
@@ -46,6 +46,9 @@ pub enum DrawOp {
     HGradient { rect: Rect, left: Rgba, right: Rgba },
     /// A `BoxShadow` with no offset: `blur` and `spread` in pixels.
     Shadow { rect: Rect, color: Rgba, blur: f32, spread: f32 },
+    /// A polygon filled from `top` at its highest point to `bottom` at its lowest: a
+    /// `LinearGradientBrush` from `0%,0%` to `0%,100%` of the geometry's bounds.
+    VGradientPolygon { points: Vec<(f32, f32)>, top: Rgba, bottom: Rgba },
 }
 
 #[derive(Default)]
@@ -105,6 +108,12 @@ impl Layer {
         }
     }
 
+    pub fn v_gradient_polygon(&mut self, points: Vec<(f32, f32)>, (top, bottom): (Rgba, Rgba)) {
+        if points.len() > 2 && (top.a > 0.0 || bottom.a > 0.0) {
+            self.ops.push(DrawOp::VGradientPolygon { points, top, bottom });
+        }
+    }
+
     pub fn polyline(&mut self, points: Vec<(f32, f32)>, width: f32, color: Rgba) {
         self.ops.push(DrawOp::Polyline { points, width, color });
     }
@@ -139,7 +148,7 @@ pub fn paint(list: DrawList, origin: Point<Pixels>, family: &str, window: &mut W
     }
 }
 
-fn paint_op(op: DrawOp, origin: Point<Pixels>, family: &str, window: &mut Window, cx: &mut App) {
+pub fn paint_op(op: DrawOp, origin: Point<Pixels>, family: &str, window: &mut Window, cx: &mut App) {
     match op {
         DrawOp::Quad { rect, color, radius, border } => {
             let (border_width, border_color) = border.unwrap_or((0.0, Rgba::default()));
@@ -173,21 +182,8 @@ fn paint_op(op: DrawOp, origin: Point<Pixels>, family: &str, window: &mut Window
             }
         }
         DrawOp::Text { x, y, text, size, color, bold } => {
-            let mut font = gpui::font(family.to_string());
-            if bold {
-                font.weight = gpui::FontWeight::BOLD;
-            }
-            let run = gpui::TextRun {
-                len: text.len(),
-                font,
-                color: hsla(color),
-                background_color: None,
-                underline: None,
-                strikethrough: None,
-            };
-            let line = window.text_system().shape_line(text, px(size), &[run], None);
-            let y = snapped_text_top(f32::from(origin.y) + y, size) - f32::from(origin.y);
-            let _ = line.paint(origin + point(px(x), px(y)), px(line_height(size)), window, cx);
+            let weight = if bold { gpui::FontWeight::BOLD } else { gpui::FontWeight::NORMAL };
+            paint_text(origin + point(px(x), px(y)), text, (size, weight), color, family, window, cx);
         }
         DrawOp::Svg { rect, path, color } => {
             let _ = window.paint_svg(rect.to_bounds(origin), path, gpui::TransformationMatrix::unit(), hsla(color), cx);
@@ -205,7 +201,25 @@ fn paint_op(op: DrawOp, origin: Point<Pixels>, family: &str, window: &mut Window
                 spread_radius: px(spread),
             };
             window.paint_shadows(rect.to_bounds(origin), Corners::default(), &[shadow]);
-        }        DrawOp::Polyline { points, width, color } => {
+        }
+        DrawOp::VGradientPolygon { points, top, bottom } => {
+            let mut builder = PathBuilder::fill();
+            for (i, (x, y)) in points.iter().enumerate() {
+                let p = origin + point(px(*x), px(*y));
+                if i == 0 {
+                    builder.move_to(p);
+                } else {
+                    builder.line_to(p);
+                }
+            }
+            builder.close();
+            if let Ok(path) = builder.build() {
+                let background =
+                    gpui::linear_gradient(180.0, gpui::linear_color_stop(top, 0.0), gpui::linear_color_stop(bottom, 1.0));
+                window.paint_path(path, background);
+            }
+        }
+        DrawOp::Polyline { points, width, color } => {
             let mut builder = PathBuilder::stroke(px(width));
             for (i, (x, y)) in points.iter().enumerate() {
                 let p = origin + point(px(*x), px(*y));
@@ -220,6 +234,32 @@ fn paint_op(op: DrawOp, origin: Point<Pixels>, family: &str, window: &mut Window
             }
         }
     }
+}
+
+/// Text whose first line box starts at `top_left`, in window coordinates. gpui shapes one line
+/// at a time, so a text with line breaks, as text from a file can have, is painted line by line.
+pub fn paint_text(
+    top_left: Point<Pixels>,
+    text: SharedString,
+    (size, weight): (f32, gpui::FontWeight),
+    color: Rgba,
+    family: &str,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if text.contains(['\n', '\r']) {
+        let lines: Vec<String> = text.split('\n').map(|line| line.trim_end_matches('\r').to_string()).collect();
+        for (index, line) in lines.into_iter().enumerate() {
+            let top = point(top_left.x, top_left.y + px(index as f32 * line_height(size)));
+            paint_text(top, SharedString::from(line), (size, weight), color, family, window, cx);
+        }
+        return;
+    }
+    let font = gpui::Font { weight, ..kerned_font(family.to_string()) };
+    let run = gpui::TextRun { len: text.len(), font, color: hsla(color), background_color: None, underline: None, strikethrough: None };
+    let line = window.text_system().shape_line(text, px(size), &[run], None);
+    let y = snapped_text_top(f32::from(top_left.y), size);
+    let _ = line.paint(point(top_left.x, px(y)), px(line_height(size)), window, cx);
 }
 
 /// Avalonia puts a text's baseline on the nearest pixel row while gpui puts it on the row

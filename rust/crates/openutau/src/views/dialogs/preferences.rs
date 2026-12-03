@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use gpui::{
-    anchored, deferred, div, point, prelude::*, px, AnyElement, App, Context, FocusHandle, MouseButton, MouseDownEvent,
+    div, point, prelude::*, px, size, AnyElement, App, Bounds, Context, FocusHandle, MouseButton, MouseDownEvent,
     MouseMoveEvent, PathPromptOptions, ScrollHandle, SharedString, Window,
 };
 use openutau_audio::audio::AudioOutputDevice;
@@ -15,12 +15,13 @@ use openutau_classic::singer_manager::SingerManager;
 use openutau_core::util::path_manager::PathManager;
 use openutau_core::util::preferences::{self, SerializablePreferences};
 
+use super::drop_down::{self, DropDown};
 use super::widgets::{
-    self, button, check_box, combo_box, combo_drop_down, label, row_label, slider, slider_value_at,
+    self, button, check_box, combo_box, label, row_label, slider, slider_value_at,
     text_line_height, toggle_switch, BoundsCell, ClickHandler, Look, CONTROL_HEIGHT, FONT_SIZE, TOGGLE_HEIGHT,
 };
 use crate::i18n::{Strings, REGISTERED_LANGUAGES};
-use crate::theme::Theme;
+use crate::theme::{Theme, UiFont};
 
 const WIDTH: f32 = 700.0;
 const HEIGHT: f32 = 460.0;
@@ -31,6 +32,10 @@ const PAGE_MARGIN: f32 = 10.0;
 const SPACING: f32 = 4.0;
 const RESTART_NOTE_SIZE: f32 = 11.0;
 const PATH_TEXT_SIZE: f32 = 11.0;
+const PATH_PADDING_X: f32 = 5.0;
+/// `Button` in a path row: 4 px padding around its text, and at least 50 px wide.
+const BUTTON_PADDING_X: f32 = 4.0;
+const BUTTON_MIN_WIDTH: f32 = 50.0;
 const DROP_DOWN_MAX_HEIGHT: f32 = 504.0;
 const FONT_DROP_DOWN_MAX_HEIGHT: f32 = 320.0;
 
@@ -151,7 +156,7 @@ impl Combo {
                 .chain(REGISTERED_LANGUAGES.iter().map(|l| SharedString::from(native_name(l).to_string())))
                 .collect(),
             Combo::Channel => keys(&["prefs.channel.stable", "prefs.channel.beta", "prefs.channel.alpha"]),
-            Combo::AudioDevice => Vec::new(),
+            Combo::AudioDevice | Combo::Theme => Vec::new(),
             Combo::AudioBackEnd => keys(&[
                 "prefs.playback.backend.auto",
                 "prefs.playback.backend.mini",
@@ -171,7 +176,6 @@ impl Combo {
             Combo::OnnxRunner => names(onnx_runners()),
             Combo::GameBackend => names(&["ONNX", "GGML"]),
             Combo::MergePhrases => names(&MERGE_PHRASES_SECS),
-            Combo::Theme => names(&["Light", "Dark"]),
             Combo::UiFontFamily => font_families.iter().map(|f| SharedString::from(f.clone())).collect(),
             Combo::DegreeStyle => keys(&[
                 "prefs.appearance.degree.off",
@@ -199,7 +203,7 @@ impl Combo {
                 "alpha" => 2,
                 _ => 0,
             }),
-            Combo::AudioDevice => None,
+            Combo::AudioDevice | Combo::Theme => None,
             Combo::AudioBackEnd => Some(prefs.audio_back_end as usize).filter(|i| *i < 3),
             Combo::LockStartTime => usize::try_from(prefs.lock_start_time).ok().filter(|i| *i < 3),
             Combo::AutoScroll => usize::try_from(prefs.playback_auto_scroll).ok().filter(|i| *i < 3),
@@ -210,7 +214,6 @@ impl Combo {
                 let text = if prefs.merge_phrases_sec == 0.0 { "Auto".to_string() } else { prefs.merge_phrases_sec.to_string() };
                 Some(position(&MERGE_PHRASES_SECS, &text).unwrap_or(0))
             }
-            Combo::Theme => position(&["Light", "Dark"], &prefs.theme_name),
             Combo::UiFontFamily => font_families.iter().position(|f| f.eq_ignore_ascii_case(&prefs.ui_font_family)),
             Combo::DegreeStyle => usize::try_from(prefs.degree_style).ok().filter(|i| *i < 3),
             Combo::DefaultRenderer => position(&RENDERERS, &prefs.default_renderer).or(Some(0)),
@@ -236,7 +239,7 @@ impl Combo {
                 }
             }
             Combo::Channel => prefs.channel = ["stable", "beta", "alpha"][index.min(2)].to_string(),
-            Combo::AudioDevice => {}
+            Combo::AudioDevice | Combo::Theme => {}
             Combo::AudioBackEnd => prefs.audio_back_end = index as u32,
             Combo::LockStartTime => prefs.lock_start_time = index as i32,
             Combo::AutoScroll => prefs.playback_auto_scroll = index as i32,
@@ -247,7 +250,6 @@ impl Combo {
                 let item = MERGE_PHRASES_SECS[index];
                 prefs.merge_phrases_sec = if item == "Auto" { 0.0 } else { item.parse().unwrap_or(0.0) };
             }
-            Combo::Theme => prefs.theme_name = ["Light", "Dark"][index].to_string(),
             Combo::UiFontFamily => {
                 if let Some(family) = font_families.get(index) {
                     prefs.ui_font_family = family.trim().to_string();
@@ -441,6 +443,17 @@ pub struct PreferencesDialog {
     audio: AudioActions,
     audio_devices: Vec<AudioOutputDevice>,
     audio_device: Option<usize>,
+    theme_names: Vec<String>,
+}
+
+/// `ThemeManager.GetAvailableThemes`.
+fn available_themes() -> Vec<String> {
+    let custom = crate::custom_theme::list_themes().into_iter().map(|(name, _)| name);
+    ["Light".to_string(), "Dark".to_string()].into_iter().chain(custom).collect()
+}
+
+fn is_theme_editable(name: &str) -> bool {
+    name != "Light" && name != "Dark"
 }
 
 /// `on_changed` follows every change of a preference; `on_singers_refreshed` follows the
@@ -471,6 +484,7 @@ pub fn open(owner: &Window, cx: &mut App, look: Look, on_changed: OnChanged, on_
             audio,
             audio_devices,
             audio_device,
+            theme_names: available_themes(),
         }
     });
 }
@@ -505,17 +519,106 @@ impl PreferencesDialog {
 
     /// The device list is the output's, read when the dialog opened, as the view model does.
     fn combo_items(&self, combo: Combo) -> Vec<SharedString> {
-        if combo == Combo::AudioDevice {
-            return self.audio_devices.iter().map(|device| SharedString::from(device.to_string())).collect();
+        match combo {
+            Combo::AudioDevice => self.audio_devices.iter().map(|device| SharedString::from(device.to_string())).collect(),
+            Combo::Theme => self.theme_names.iter().map(|name| SharedString::from(name.clone())).collect(),
+            _ => combo.items(&self.look, &self.font_families),
         }
-        combo.items(&self.look, &self.font_families)
     }
 
     fn combo_selected(&self, combo: Combo) -> Option<usize> {
-        if combo == Combo::AudioDevice {
-            return self.audio_device;
+        match combo {
+            Combo::AudioDevice => self.audio_device,
+            Combo::Theme => {
+                let prefs = preferences::get();
+                self.theme_names.iter().position(|name| *name == prefs.theme_name)
+            }
+            _ => combo.selected(&preferences::get(), &self.font_families),
         }
-        combo.selected(&preferences::get(), &self.font_families)
+    }
+
+    fn select_theme(&mut self, name: String, cx: &mut Context<Self>) {
+        self.change(cx, |prefs| prefs.theme_name = name);
+    }
+
+    /// `OpenCustomThemeEditor`: the editor previews its colors on every window, this dialog
+    /// included, and keeps the theme box locked until it closes.
+    fn open_theme_editor(&mut self, cx: &mut Context<Self>) {
+        let name = preferences::get().theme_name.clone();
+        let Some(path) = crate::custom_theme::theme_path(&name) else {
+            return;
+        };
+        let dialog = cx.entity().downgrade();
+        let on_changed = self.on_changed.clone();
+        let refresh: OnChanged = Rc::new(move |cx: &mut App| {
+            let _ = dialog.update(cx, |this, cx| {
+                this.look.theme = Theme::for_theme_name(&preferences::get().theme_name);
+                cx.notify();
+            });
+            on_changed(cx);
+        });
+        super::theme_editor::open(cx, self.look, path, refresh);
+        cx.notify();
+    }
+
+    /// `OnCustomThemeCreate`.
+    fn create_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let look = self.look;
+        let dialog = cx.entity().downgrade();
+        let owner = window.window_handle();
+        let on_finish: super::type_in::OnFinish = Box::new(move |name: String, _, cx: &mut App| {
+            if name.is_empty() {
+                cx.defer(move |cx| {
+                    let _ = owner.update(cx, |_, window, cx| {
+                        let text = look.get("prefs.appearance.customtheme.create.empty");
+                        let title = look.get("prefs.appearance.customtheme.create.title");
+                        super::message_box::show_modal(window, cx, look, text, title, Box::new(|_| {}));
+                    });
+                });
+                return;
+            }
+            let yaml = crate::custom_theme::ThemeYaml { name: name.clone(), ..Default::default() };
+            let path = PathManager::inst().themes_path().join(crate::custom_theme::file_name_for(&name));
+            if let Err(e) = yaml.create(&path) {
+                log::error!("Failed to write {}: {e:#}", path.display());
+            }
+            let _ = dialog.update(cx, |this, cx| {
+                this.theme_names = available_themes();
+                cx.notify();
+            });
+        });
+        let options = super::type_in::TypeInOptions {
+            title: look.get("prefs.appearance.customtheme.create.title"),
+            text: "",
+            prompt: Some(look.get("prefs.appearance.customtheme.create.prompt")),
+            height: None,
+        };
+        super::type_in::open(window, cx, look, options, on_finish);
+    }
+
+    /// `OnCustomThemeDelete`: the theme before it in the list is selected after the file goes.
+    fn delete_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let look = self.look;
+        let dialog = cx.entity().downgrade();
+        let on_result: super::message_box::OnResult = Box::new(move |result, cx: &mut App| {
+            if result != super::message_box::MessageBoxResult::Yes {
+                return;
+            }
+            let _ = dialog.update(cx, |this, cx| {
+                let name = preferences::get().theme_name.clone();
+                let previous = this.theme_names.iter().take_while(|item| **item != name).last().cloned().unwrap_or_default();
+                if let Some(path) = crate::custom_theme::theme_path(&name) {
+                    if let Err(e) = std::fs::remove_file(&path) {
+                        log::error!("Failed to delete {}: {e}", path.display());
+                    }
+                }
+                this.theme_names = available_themes();
+                this.select_theme(previous, cx);
+            });
+        });
+        let text = look.get("prefs.appearance.customtheme.delete.message");
+        let title = look.get("prefs.appearance.customtheme.delete.title");
+        super::message_box::show(window, cx, look, text, title, super::message_box::MessageBoxButtons::YesNo, None, on_result);
     }
 
     /// The `AudioOutputDevice` subscription: the device is opened unless the system default
@@ -655,24 +758,41 @@ impl PreferencesDialog {
         div().py(px(4.0)).flex().gap(px(10.0)).children(buttons.into_iter().map(|b| b.flex_1())).into_any_element()
     }
 
-    /// `TextBox.no-input`: a read-only path in 11 px text, with the placeholder when empty.
-    fn path_box(&self, path: &str, placeholder: bool) -> gpui::Div {
+    /// `TextBox.no-input` with `TextWrapping="Wrap"`: a read-only path in 11 px text, with the
+    /// placeholder when empty, `width` wide and as tall as its lines.
+    fn path_box(&self, path: &str, placeholder: bool, width: f32, window: &Window) -> gpui::Div {
         let theme = self.look.theme;
         let (text, color) = if path.is_empty() && placeholder {
             (self.look.get("prefs.placeholdertext.none").to_string(), theme.foreground_disabled)
         } else {
             (path.to_string(), theme.foreground)
         };
-        let text_top = widgets::centered(CONTROL_HEIGHT, text_line_height(&text, PATH_TEXT_SIZE));
+        let line_height = text_line_height(&text, PATH_TEXT_SIZE);
+        let text_top = widgets::centered(CONTROL_HEIGHT, line_height);
+        let lines = super::message_box::wrap_sized(window, &text, self.look.family, PATH_TEXT_SIZE, width - 2.0 * PATH_PADDING_X);
+        let height = path_box_height(lines.len());
         div()
             .relative()
-            .min_w_0()
-            .h(px(CONTROL_HEIGHT))
+            .flex_none()
+            .w(px(width))
+            .h(px(height))
             .bg(theme.background)
-            .pl(px(5.0))
+            .pl(px(PATH_PADDING_X))
+            .pt(px(text_top))
             .overflow_hidden()
-            .child(label(text, PATH_TEXT_SIZE, color).mt(px(text_top)))
+            .children(lines.into_iter().map(|line| label(line, PATH_TEXT_SIZE, color).h(px(line_height))))
             .child(div().absolute().inset_0().border_1().border_color(self.look.border()))
+    }
+
+    /// A path row's box beside its 10 px gap and open button.
+    fn path_row_box_width(&self, window: &Window) -> f32 {
+        let open = widgets::text_width(window, self.look.get("button.open"), FONT_SIZE, self.look.family) + 2.0 * BUTTON_PADDING_X;
+        Self::page_width(window) - 10.0 - open.ceil().max(BUTTON_MIN_WIDTH)
+    }
+
+    /// The width of the page's content, inside its margins.
+    fn page_width(window: &Window) -> f32 {
+        f32::from(window.viewport_size().width) - DRAWER_WIDTH - 2.0 * PAGE_MARGIN
     }
 
     fn general_page(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
@@ -727,17 +847,20 @@ impl PreferencesDialog {
         ]
     }
 
-    fn paths_page(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn paths_page(&mut self, window: &Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let singer_path = PathManager::inst().singers_path().to_string_lossy().into_owned();
         let additional_path = PathManager::inst().additional_singers_path();
+        let box_width = self.path_row_box_width(window);
         let path_row = |this: &Self, path: &str, placeholder: bool, open: gpui::Stateful<gpui::Div>| {
+            // The box has no margin and the button 4 px above and below, so the row is as tall
+            // as the taller of the two, centring the other.
             div()
-                .h(px(CONTROL_HEIGHT + 8.0))
+                .min_h(px(CONTROL_HEIGHT + 8.0))
                 .flex()
-                .items_start()
-                .child(this.path_box(path, placeholder).flex_1().mt(px(4.0)))
+                .items_center()
+                .child(this.path_box(path, placeholder, box_width, window))
                 .child(div().flex_none().w(px(10.0)))
-                .child(open.my(px(4.0)))
+                .child(open)
         };
         let open_singers = self.action_button("open-singers", "button.open", cx, |_, _, cx| {
             let path = PathManager::inst().singers_path();
@@ -771,11 +894,13 @@ impl PreferencesDialog {
             })
             .detach();
         });
-        let refresh = self.action_button("refresh-singers", "singers.refresh", cx, |this, _, cx| {
+        let refresh = self.action_button("refresh-singers", "singers.refresh", cx, |this, window, cx| {
             let on_singers_refreshed = this.on_singers_refreshed.clone();
             let search = cx.background_spawn(async { SingerManager::inst().search_all_singers() });
+            let owner = window.window_handle();
+            let look = this.look.clone();
             cx.spawn(async move |_, cx| {
-                search.await;
+                crate::views::loading::load_for(owner, look, search, cx).await;
                 let _ = cx.update(|cx| on_singers_refreshed(cx));
             })
             .detach();
@@ -841,28 +966,62 @@ impl PreferencesDialog {
         rows
     }
 
-    /// The 18x18 glyph buttons next to the theme box; only Create applies to the built-in themes.
-    fn create_theme_button(&self) -> AnyElement {
-        let theme = self.look.theme;
-        let bar = |x: f32, y: f32, w: f32, h: f32| div().absolute().left(px(x)).top(px(y)).w(px(w)).h(px(h)).rounded(px(0.4)).bg(theme.foreground);
-        div()
-            .id("create-theme")
+    /// An 18 px glyph button next to the theme box, locked while the theme editor is open.
+    fn theme_button(
+        &self,
+        id: &'static str,
+        tip_key: &'static str,
+        glyph: AnyElement,
+        cx: &mut Context<Self>,
+        on_click: fn(&mut Self, &mut Window, &mut Context<Self>),
+    ) -> AnyElement {
+        let look = self.look;
+        let theme = look.theme;
+        let enabled = !super::theme_editor::is_open();
+        let background = if enabled { look.button_background() } else { theme.palette.background_disabled };
+        let mut button = div()
+            .id(id)
             .relative()
             .flex_none()
             .ml(px(5.0))
             .w(px(18.0))
             .h(px(CONTROL_HEIGHT))
-            .bg(self.look.button_background())
-            .hover(move |style| style.bg(theme.button_background_pointer_over))
-            .child(
-                div()
-                    .absolute()
-                    .top(px(1.0))
-                    .size(px(18.0))
-                    .child(bar(8.05, 3.33, 1.92, 11.34))
-                    .child(bar(3.33, 8.06, 11.34, 1.91)),
-            )
-            .into_any_element()
+            .bg(background)
+            .child(div().absolute().top(px(1.0)).size(px(18.0)).child(glyph))
+            .tooltip(widgets::text_tip(theme, look.family, look.get(tip_key)));
+        if enabled {
+            button = button
+                .hover(move |style| style.bg(theme.button_background_pointer_over))
+                .on_click(cx.listener(move |this, _, window, cx| on_click(this, window, cx)));
+        }
+        button.into_any_element()
+    }
+
+    fn theme_buttons(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let theme = self.look.theme;
+        let color = if super::theme_editor::is_open() { theme.foreground_disabled } else { theme.foreground };
+        let glyph = |icon: &crate::icons::Icon| gpui::svg().path(icon.path()).size(px(18.0)).text_color(color).into_any_element();
+        let bar = |x: f32, y: f32, w: f32, h: f32| div().absolute().left(px(x)).top(px(y)).w(px(w)).h(px(h)).rounded(px(0.4)).bg(color);
+        let plus = div().size_full().relative().child(bar(8.05, 3.33, 1.92, 11.34)).child(bar(3.33, 8.06, 11.34, 1.91)).into_any_element();
+        let mut buttons = Vec::new();
+        if is_theme_editable(&preferences::get().theme_name) {
+            buttons.push(self.theme_button(
+                "edit-theme",
+                "prefs.appearance.customtheme.edit.title",
+                glyph(&crate::icons::THEME_EDIT),
+                cx,
+                |this, _, cx| this.open_theme_editor(cx),
+            ));
+            buttons.push(self.theme_button(
+                "delete-theme",
+                "prefs.appearance.customtheme.delete.title",
+                glyph(&crate::icons::THEME_DELETE),
+                cx,
+                Self::delete_theme,
+            ));
+        }
+        buttons.push(self.theme_button("create-theme", "prefs.appearance.customtheme.create.title", plus, cx, Self::create_theme));
+        buttons
     }
 
     fn appearance_page(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
@@ -874,8 +1033,8 @@ impl PreferencesDialog {
         let theme_row = div()
             .flex()
             .items_center()
-            .child(div().flex_1().py(px(4.0)).child(self.combo(Combo::Theme, true, cx).w_full()))
-            .child(self.create_theme_button())
+            .child(div().flex_1().py(px(4.0)).child(self.combo(Combo::Theme, !super::theme_editor::is_open(), cx).w_full()))
+            .children(self.theme_buttons(cx))
             .into_any_element();
         let minus = self.text_button("ui-scale-minus", "-", cx, |this, _, cx| {
             this.change(cx, |prefs| prefs.ui_scale = clamp_ui_scale(step_ui_scale(prefs.ui_scale, -0.05)));
@@ -969,7 +1128,7 @@ impl PreferencesDialog {
         ]
     }
 
-    fn utau_page(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn utau_page(&mut self, window: &Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let prefs = preferences::get();
         let vlabeler = prefs.v_labeler_path.clone();
         let set_param = prefs.set_param_path.clone();
@@ -992,10 +1151,10 @@ impl PreferencesDialog {
             self.heading("prefs.otoeditor.select", 10.0),
             self.combo_row(Combo::OtoEditor, true, cx),
             self.heading("prefs.advanced.vlabelerpath", 10.0),
-            div().py(px(4.0)).child(self.path_box(&vlabeler, true)).into_any_element(),
+            div().py(px(4.0)).child(self.path_box(&vlabeler, true, Self::page_width(window), window)).into_any_element(),
             self.button_row(vec![reset_vlabeler, select_vlabeler]),
             self.heading("prefs.otoeditor.setparampath", 10.0),
-            div().py(px(4.0)).child(self.path_box(&set_param, true)).into_any_element(),
+            div().py(px(4.0)).child(self.path_box(&set_param, true, Self::page_width(window), window)).into_any_element(),
             self.button_row(vec![reset_set_param, select_set_param]),
         ]
     }
@@ -1065,15 +1224,15 @@ impl PreferencesDialog {
         vec![self.heading("prefs.advanced.rememberfiletypes", 10.0), file_types]
     }
 
-    fn page(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn page(&mut self, window: &Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         match self.page {
             0 => self.general_page(cx),
             1 => self.playback_page(cx),
-            2 => self.paths_page(cx),
+            2 => self.paths_page(window, cx),
             3 => self.editing_page(cx),
             4 => self.rendering_page(cx),
             5 => self.appearance_page(cx),
-            6 => self.utau_page(cx),
+            6 => self.utau_page(window, cx),
             7 => self.diffsinger_page(cx),
             _ => self.advanced_page(cx),
         }
@@ -1084,6 +1243,7 @@ impl PreferencesDialog {
         let theme = look.theme;
         let hover = theme.button_background_pointer_over;
         let selected_background = look.list_selected();
+        let selected_hover = look.list_selected_pointer_over();
         let mut list = div().flex_none().w(px(DRAWER_WIDTH)).h_full().bg(look.list_background()).flex().flex_col();
         for (index, key) in PAGES.iter().enumerate() {
             let text = look.get(key);
@@ -1099,7 +1259,7 @@ impl PreferencesDialog {
                     this.scroll.set_offset(point(px(0.0), px(0.0)));
                     cx.notify();
                 }));
-            item = if index == self.page { item.bg(selected_background) } else { item.hover(move |style| style.bg(hover)) };
+            item = if index == self.page { item.bg(selected_background).hover(move |style| style.bg(selected_hover)) } else { item.hover(move |style| style.bg(hover)) };
             list = list.child(item);
         }
         list.into_any_element()
@@ -1109,7 +1269,7 @@ impl PreferencesDialog {
         super::widgets::scroll_indicator(self.scroll.clone())
     }
 
-    fn drop_down(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn drop_down(&self, window: &Window, cx: &mut Context<Self>) -> Option<DropDown> {
         let open = self.open_combo.as_ref()?;
         let combo = open.combo;
         let items = self.combo_items(combo);
@@ -1122,15 +1282,19 @@ impl PreferencesDialog {
                 this.open_combo = None;
                 if combo == Combo::AudioDevice {
                     this.select_audio_device(index, cx);
+                } else if combo == Combo::Theme {
+                    if let Some(name) = this.theme_names.get(index).cloned() {
+                        this.select_theme(name, cx);
+                    }
                 } else {
                     this.change(cx, |prefs| combo.select(prefs, index, &font_families));
                 }
             });
         });
         let max_height = if combo == Combo::UiFontFamily { FONT_DROP_DOWN_MAX_HEIGHT } else { DROP_DOWN_MAX_HEIGHT };
-        let list = combo_drop_down(&items, selected, open.width, &self.look, on_select);
-        let list = div().id("drop-down").max_h(px(max_height)).overflow_y_scroll().child(list);
-        Some(deferred(anchored().position(point(px(open.x), px(open.y))).child(list)).with_priority(1).into_any_element())
+        let anchor = Bounds { origin: point(px(open.x), px(open.y - CONTROL_HEIGHT)), size: size(px(open.width), px(CONTROL_HEIGHT)) };
+        let on_dismiss = drop_down::on_dismiss(cx, |this: &mut Self| this.open_combo = None);
+        Some(drop_down::combo_list(window, anchor, items, selected, max_height, self.look, on_select, on_dismiss))
     }
 }
 
@@ -1139,7 +1303,7 @@ impl Render for PreferencesDialog {
         let look = self.look;
         let theme = look.theme;
         window.set_window_title(look.get("prefs.caption"));
-        let rows = self.page(cx);
+        let rows = self.page(window, cx);
         let drawer = self.drawer(cx);
         let pages = div()
             .id("pages")
@@ -1149,7 +1313,8 @@ impl Render for PreferencesDialog {
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
             .child(div().p(px(PAGE_MARGIN)).flex().flex_col().gap(px(SPACING)).children(rows));
-        let drop_down = self.drop_down(cx);
+        let drop_down = self.drop_down(window, cx);
+        drop_down::sync(window, cx, drop_down);
         let indicator = self.scroll_indicator();
         div()
             .id("preferences")
@@ -1158,13 +1323,12 @@ impl Render for PreferencesDialog {
             .size_full()
             .bg(theme.background)
             .text_color(theme.foreground)
-            .font_family(look.family)
+            .ui_font(look.family)
             .text_size(px(FONT_SIZE))
             .flex()
             .child(drawer)
             .child(pages)
             .child(indicator)
-            .children(drop_down)
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _: &MouseDownEvent, _, cx| {
@@ -1191,9 +1355,21 @@ impl Render for PreferencesDialog {
     }
 }
 
+/// Measured on the original: one line keeps the 20 px control height, and each further 11 px
+/// line adds its line height, rounded down (two lines are 34 px).
+fn path_box_height(lines: usize) -> f32 {
+    (CONTROL_HEIGHT + lines.saturating_sub(1) as f32 * crate::theme::line_height(PATH_TEXT_SIZE)).floor()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_wrapped_path_box_grows_by_a_line_height_per_line() {
+        assert_eq!(path_box_height(1), 20.0);
+        assert_eq!(path_box_height(2), 34.0);
+    }
 
     #[test]
     fn ui_scale_steps_by_five_percent_within_the_limits() {

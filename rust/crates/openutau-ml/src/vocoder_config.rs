@@ -22,6 +22,7 @@ pub struct DsVocoderConfig {
     pub mel_base: String,
     /// "slaney" or "htk".
     pub mel_scale: String,
+    #[serde(deserialize_with = "openutau_core::util::yaml_bool::deserialize")]
     pub pitch_controllable: bool,
 }
 

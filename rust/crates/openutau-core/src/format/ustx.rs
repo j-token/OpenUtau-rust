@@ -4,6 +4,8 @@ use anyhow::{bail, Context, Result};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 
+use crate::util::write_utf8_with_bom;
+
 use crate::ustx::{
     abbr, default_exp_selectors_vec, UExpressionDescriptor, UPart, UProject, UTempo, UTimeSignature, UTrack, UVoicePart,
     UWavePart,
@@ -184,16 +186,24 @@ pub fn to_yaml(project: &mut UProject) -> Result<String> {
 pub fn save(path: &Path, project: &mut UProject) -> Result<()> {
     project.file_path = path.to_string_lossy().into_owned();
     let text = to_yaml(project)?;
-    std::fs::write(path, text).with_context(|| format!("Failed to save ustx: {}", path.display()))?;
+    write_utf8_with_bom(path, &text).with_context(|| format!("Failed to save ustx: {}", path.display()))?;
     project.saved = true;
+    set_recovery_path(String::new());
     Ok(())
 }
 
-/// Writes a recovery copy without touching the project's path or saved flag.
+/// Writes a recovery copy without touching the project's path or saved flag, and remembers it
+/// for the welcome page's recovery button.
 pub fn auto_save(path: &Path, project: &mut UProject) -> Result<()> {
     let text = to_yaml(project)?;
-    std::fs::write(path, text)?;
+    write_utf8_with_bom(path, &text)?;
+    set_recovery_path(path.to_string_lossy().into_owned());
     Ok(())
+}
+
+fn set_recovery_path(path: String) {
+    crate::util::preferences::get_mut().recovery_path = path;
+    crate::util::preferences::save();
 }
 
 /// Parses ustx text; singers and phonemizers are resolved later by the caller.

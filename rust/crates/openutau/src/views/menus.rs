@@ -6,16 +6,20 @@ use gpui::{
     div, prelude::*, px, svg, AnyElement, Context, Hsla, MouseButton, MouseDownEvent, MouseMoveEvent,
     SharedString, Window,
 };
-use openutau_core::ustx::{PartId, UPart, UProject};
+use openutau_core::api;
+use openutau_core::ustx::{PartId, UPart, UProject, UTrack};
+use openutau_render::renderers;
 
 use crate::i18n::Strings;
 use crate::icons;
-use crate::theme::{font_size, hsla, line_height, Theme};
+use crate::theme::{font_size, hsla, kerned_font, line_height, Theme, UiFont};
+use crate::window_layout::WindowLayout;
 
 pub const MENU_HEIGHT: f32 = 24.0;
 pub const ITEM_HEIGHT: f32 = 24.0;
 pub const ITEM_PADDING_X: f32 = 8.0;
 pub const SEPARATOR_HEIGHT: f32 = 1.0;
+const SEPARATOR_ROW_LINE_TOP: f32 = 12.0;
 const GESTURE_MARGIN: f32 = 24.0;
 /// Measured on the original: the chevron column, from the gesture's right edge to the
 /// item's right padding.
@@ -27,19 +31,39 @@ pub enum MenuCommand {
     Open,
     /// The index into `Preferences.RecentFiles`.
     OpenRecent(usize),
+    /// The index into the templates listed when the menu opened.
+    OpenTemplate(usize),
+    /// `OnMenuOpenProjectLocation`, which "Open Export Location" also runs.
+    OpenProjectLocation,
     Save,
     SaveAs,
+    ImportTracks,
+    ImportAudio,
+    ExportUst,
+    ExportUstTo,
+    ExportMidi,
+    ExportDs,
     Undo,
     Redo,
     FullScreen,
+    Layout(WindowLayout),
     ExportWav,
     ExportWavTo,
     ExportMixdown,
     ExportWavRangeTo,
     ExportMixdownRange,
     ClearCache,
+    Wiki,
+    CheckUpdate,
+    PhoneticAssistant,
+    InstallWavtoolResampler,
+    ReportIssue,
+    LogsLocation,
     Preferences,
     Singers,
+    Packages,
+    DawIntegration,
+    DeveloperWindow,
     InstallSinger,
     Expressions,
     SaveTemplate,
@@ -51,8 +75,97 @@ pub enum MenuCommand {
     /// `PartDeleteCommand`: deletes the selected parts.
     PartDelete,
     PartRename(PartId),
+    PartGotoFile(PartId),
+    PartReplaceAudio(PartId),
+    PartTranscribe(PartId),
+    PartMerge(PartId),
+    PartSplit(PartId),
+    /// The voice part, then the wave part whose pitch it takes.
+    PartApplyPitch(PartId, PartId),
     Track(usize, TrackAction),
+    /// A track and an index into `api::all_factories()`.
+    TrackPhonemizer(usize, usize),
+    /// A track and an index into `renderers::supported_renderers` of its singer's type.
+    TrackRenderer(usize, usize),
+    /// An index into the open singer flyout's visible tiles.
+    SingerTile(SingerTileAction, usize),
     Other,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SingerTileAction {
+    OpenLocation,
+    EditSearchTerms,
+    RemoveFromRecent,
+}
+
+/// `SingerFlyout.TileContextRequested`, for a singer that is installed.
+pub fn singer_tile_menu(strings: &Strings, index: usize, is_recent: bool) -> Vec<MenuEntry> {
+    let action = |key: &'static str, action: SingerTileAction| item(strings, key).command(MenuCommand::SingerTile(action, index));
+    let mut items = vec![
+        action("tracks.openlocation", SingerTileAction::OpenLocation),
+        action("tracks.searchterms.edit", SingerTileAction::EditSearchTerms),
+    ];
+    if is_recent {
+        items.push(action("tracks.removefromrecent", SingerTileAction::RemoveFromRecent));
+    }
+    entries(items)
+}
+
+/// `TrackHeaderViewModel.RefreshPhonemizers`: the singer's default, the recent ones by tag, then
+/// every phonemizer under "More ..." grouped by language.
+pub fn phonemizer_menu(strings: &Strings, track: &UTrack, recent_ids: &[String]) -> Vec<MenuEntry> {
+    let factories = api::all_factories();
+    let select = |factory: &api::PhonemizerFactory, header: String| {
+        let index = factories.iter().position(|f| f.id == factory.id).unwrap_or_default();
+        MenuEntry::Item(MenuItem::new(header).command(MenuCommand::TrackPhonemizer(track.track_no, index)))
+    };
+    let mut items = Vec::new();
+    if let Some(singer) = track.singer_ref.as_ref().filter(|s| s.found()) {
+        if let Some(factory) = api::find_factory(&singer.default_phonemizer()) {
+            items.push(select(&factory, format!("{}{factory}", strings.get("tracks.singerdefault"))));
+        }
+    }
+    let mut recent: Vec<api::PhonemizerFactory> = recent_ids.iter().filter_map(|id| api::find_factory(id)).collect();
+    recent.sort_by(|a, b| api::tag_order(&a.tag, &b.tag));
+    items.extend(recent.iter().map(|factory| select(factory, factory.to_string())));
+
+    let mut languages: Vec<&str> = factories.iter().map(|f| f.language.as_str()).collect();
+    languages.sort_by(|a, b| api::tag_order(a, b));
+    languages.dedup();
+    let groups = languages
+        .into_iter()
+        .map(|language| {
+            let members = factories.iter().filter(|f| f.language == language).map(|f| select(f, f.to_string())).collect();
+            MenuEntry::Item(MenuItem::new(phonemizer_group_header(strings, language)).children(members))
+        })
+        .collect();
+    items.push(MenuEntry::Item(MenuItem::new(format!("{} ...", strings.get("tracks.more"))).children(groups)));
+    items
+}
+
+/// `GetPhonemizerGroupHeader`: phonemizers without a language are "General".
+fn phonemizer_group_header(strings: &Strings, language: &str) -> String {
+    if language.is_empty() {
+        return "General".into();
+    }
+    match strings.try_get(&format!("languages.{}", language.to_lowercase())) {
+        Some(name) => format!("{language}: {name}"),
+        None => language.to_string(),
+    }
+}
+
+/// `TrackHeaderViewModel.RefreshRenderers`: empty without a found singer, and the button then
+/// opens nothing.
+pub fn renderer_menu(track: &UTrack) -> Vec<MenuEntry> {
+    let Some(singer) = track.singer_ref.as_ref().filter(|s| s.found()) else {
+        return Vec::new();
+    };
+    renderers::supported_renderers(singer.singer_type())
+        .iter()
+        .enumerate()
+        .map(|(index, name)| MenuEntry::Item(MenuItem::new(*name).command(MenuCommand::TrackRenderer(track.track_no, index))))
+        .collect()
 }
 
 /// The context menus of a track header and of its mute and solo buttons.
@@ -71,24 +184,25 @@ pub enum TrackAction {
     SoloOnly,
     SoloAdditionally,
     UnsoloAll,
+    TrackColor,
+    VoiceColorRemapping,
+    MixFx,
 }
 
-/// The `ContextMenu` of TrackHeader.axaml. The track color, voice color remapping and mix FX
-/// items open dialogs this port does not have yet, so they show disabled.
+/// The `ContextMenu` of TrackHeader.axaml.
 pub fn track_context_menu(strings: &Strings, track_no: usize) -> Vec<MenuEntry> {
     let action = |key: &'static str, action: TrackAction| MenuEntry::Item(item(strings, key).command(MenuCommand::Track(track_no, action)));
-    let unavailable = |key: &'static str| MenuEntry::Item(item(strings, key).enabled(false));
     vec![
         action("tracks.remove", TrackAction::Remove),
         action("tracks.moveup", TrackAction::MoveUp),
         action("tracks.movedown", TrackAction::MoveDown),
         action("tracks.rename", TrackAction::Rename),
-        unavailable("tracks.trackcolor"),
+        action("tracks.trackcolor", TrackAction::TrackColor),
         action("tracks.duplicate", TrackAction::Duplicate),
         action("tracks.duplicatesettings", TrackAction::DuplicateSettings),
-        unavailable("dialogs.voicecolorremapping"),
+        action("dialogs.voicecolorremapping", TrackAction::VoiceColorRemapping),
         MenuEntry::Separator,
-        unavailable("tracks.mixfx"),
+        action("tracks.mixfx", TrackAction::MixFx),
     ]
 }
 
@@ -116,7 +230,20 @@ pub fn solo_context_menu(strings: &Strings, track_no: usize) -> Vec<MenuEntry> {
 #[derive(Clone)]
 pub enum MenuEntry {
     Item(MenuItem),
+    /// `<Separator/>`, or `Header="-"` with `Height="1"`.
     Separator,
+    /// `Header="-"` in a menu whose item style binds no `Height`: measured on the original,
+    /// the item keeps its full height and draws the line across its middle.
+    SeparatorRow,
+}
+
+impl MenuEntry {
+    pub fn height(&self) -> f32 {
+        match self {
+            MenuEntry::Item(_) | MenuEntry::SeparatorRow => ITEM_HEIGHT,
+            MenuEntry::Separator => SEPARATOR_HEIGHT,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -128,11 +255,12 @@ pub struct MenuItem {
     pub command: MenuCommand,
     /// `MenuItemViewModel(isChecked)`: an icon slot, with the check mark when true.
     pub checked: Option<bool>,
+    pub tooltip: Option<SharedString>,
 }
 
 impl MenuItem {
     pub fn new(header: impl Into<SharedString>) -> Self {
-        MenuItem { header: header.into(), gesture: None, enabled: true, children: Vec::new(), command: MenuCommand::Other, checked: None }
+        MenuItem { header: header.into(), gesture: None, enabled: true, children: Vec::new(), command: MenuCommand::Other, checked: None, tooltip: None }
     }
 
     pub fn gesture(mut self, gesture: &'static str) -> Self {
@@ -184,6 +312,7 @@ pub struct MainMenuState {
     pub has_range_selection: bool,
     pub project_page: bool,
     pub recent_files: Vec<String>,
+    /// Template paths relative to the templates folder.
     pub templates: Vec<String>,
     /// `RefreshCacheSize` measures it after the menu opens; until then the header shows alone.
     pub cache_size: Option<String>,
@@ -195,20 +324,22 @@ pub fn main_menu(strings: &Strings, state: &MainMenuState) -> Vec<MenuItem> {
     let s = strings;
     let file = item(s, "menu.file").enabled(state.project_page).children(vec![
         MenuEntry::Item(item(s, "menu.file.new").gesture("Ctrl+N").command(MenuCommand::New)),
-        MenuEntry::Item(item(s, "menu.file.newfromtemplate").children(entries(state.templates.iter().map(MenuItem::new)))),
+        MenuEntry::Item(item(s, "menu.file.newfromtemplate").children(entries(
+            state.templates.iter().enumerate().map(|(i, name)| MenuItem::new(name).command(MenuCommand::OpenTemplate(i))),
+        ))),
         MenuEntry::Item(item(s, "menu.file.savetemplate").command(MenuCommand::SaveTemplate)),
         Separator,
         MenuEntry::Item(item(s, "menu.file.open").gesture("Ctrl+O").command(MenuCommand::Open)),
         MenuEntry::Item(item(s, "menu.file.openrecent").children(entries(
             state.recent_files.iter().enumerate().map(|(i, file)| MenuItem::new(file).command(MenuCommand::OpenRecent(i))),
         ))),
-        MenuEntry::Item(item(s, "menu.file.openprojectlocation")),
+        MenuEntry::Item(item(s, "menu.file.openprojectlocation").command(MenuCommand::OpenProjectLocation)),
         Separator,
         MenuEntry::Item(item(s, "menu.file.save").gesture("Ctrl+S").command(MenuCommand::Save)),
         MenuEntry::Item(item(s, "menu.file.saveas").gesture("Ctrl+Shift+S").command(MenuCommand::SaveAs)),
         Separator,
-        MenuEntry::Item(item(s, "menu.file.importtracks")),
-        MenuEntry::Item(item(s, "menu.file.importaudio")),
+        MenuEntry::Item(item(s, "menu.file.importtracks").command(MenuCommand::ImportTracks)),
+        MenuEntry::Item(item(s, "menu.file.importaudio").command(MenuCommand::ImportAudio)),
         Separator,
         MenuEntry::Item(item(s, "menu.file.exportaudio").children(vec![
             MenuEntry::Item(item(s, "menu.file.exportwav").command(MenuCommand::ExportWav)),
@@ -223,12 +354,12 @@ pub fn main_menu(strings: &Strings, state: &MainMenuState) -> Vec<MenuItem> {
             ),
         ])),
         MenuEntry::Item(item(s, "menu.file.exportproject").children(entries([
-            item(s, "menu.file.exportust"),
-            item(s, "menu.file.exportustto"),
-            item(s, "menu.file.exportmidi"),
-            item(s, "menu.file.exportds"),
+            item(s, "menu.file.exportust").command(MenuCommand::ExportUst),
+            item(s, "menu.file.exportustto").command(MenuCommand::ExportUstTo),
+            item(s, "menu.file.exportmidi").command(MenuCommand::ExportMidi),
+            item(s, "menu.file.exportds").command(MenuCommand::ExportDs),
         ]))),
-        MenuEntry::Item(item(s, "menu.file.openexportlocation")),
+        MenuEntry::Item(item(s, "menu.file.openexportlocation").command(MenuCommand::OpenProjectLocation)),
     ]);
     let edit = item(s, "menu.edit").enabled(state.project_page).children(entries([
         MenuItem::new(state.undo_text.clone()).gesture("Ctrl+Z").enabled(state.can_undo).command(MenuCommand::Undo),
@@ -242,30 +373,30 @@ pub fn main_menu(strings: &Strings, state: &MainMenuState) -> Vec<MenuItem> {
         ]));
     let tools = item(s, "menu.tools").children(entries([
         item(s, "menu.tools.layout").children(entries([
-            item(s, "menu.tools.layout.reset"),
-            item(s, "menu.tools.layout.vsplit11"),
-            item(s, "menu.tools.layout.vsplit12"),
-            item(s, "menu.tools.layout.vsplit13"),
-            item(s, "menu.tools.layout.hsplit11"),
-            item(s, "menu.tools.layout.hsplit12"),
-            item(s, "menu.tools.layout.hsplit13"),
+            item(s, "menu.tools.layout.reset").command(MenuCommand::Layout(WindowLayout::Reset)),
+            item(s, "menu.tools.layout.vsplit11").command(MenuCommand::Layout(WindowLayout::VSplit(2))),
+            item(s, "menu.tools.layout.vsplit12").command(MenuCommand::Layout(WindowLayout::VSplit(3))),
+            item(s, "menu.tools.layout.vsplit13").command(MenuCommand::Layout(WindowLayout::VSplit(4))),
+            item(s, "menu.tools.layout.hsplit11").command(MenuCommand::Layout(WindowLayout::HSplit(2))),
+            item(s, "menu.tools.layout.hsplit12").command(MenuCommand::Layout(WindowLayout::HSplit(3))),
+            item(s, "menu.tools.layout.hsplit13").command(MenuCommand::Layout(WindowLayout::HSplit(4))),
         ])),
         item(s, "menu.tools.fullscreen").gesture("F11").command(MenuCommand::FullScreen),
-        item(s, "menu.tools.dawintegration"),
+        item(s, "menu.tools.dawintegration").command(MenuCommand::DawIntegration),
         clear_cache_item(s, state.cache_size.as_deref()),
-        item(s, "menu.tools.debugwindow"),
-        item(s, "phoneticassistant.caption"),
+        item(s, "menu.tools.debugwindow").command(MenuCommand::DeveloperWindow),
+        item(s, "phoneticassistant.caption").command(MenuCommand::PhoneticAssistant),
         item(s, "menu.tools.singers").command(MenuCommand::Singers),
         item(s, "menu.tools.singer.install").command(MenuCommand::InstallSinger),
-        item(s, "menu.tools.wavtoolresampler.install"),
-        item(s, "menu.tools.packages"),
+        item(s, "menu.tools.wavtoolresampler.install").command(MenuCommand::InstallWavtoolResampler),
+        item(s, "menu.tools.packages").command(MenuCommand::Packages),
         item(s, "menu.tools.prefs").command(MenuCommand::Preferences),
     ]));
     let help = item(s, "menu.help").children(entries([
-        item(s, "menu.help.wiki"),
-        item(s, "menu.help.checkupdate"),
-        item(s, "menu.help.reportissue"),
-        item(s, "menu.help.logslocation"),
+        item(s, "menu.help.wiki").command(MenuCommand::Wiki),
+        item(s, "menu.help.checkupdate").command(MenuCommand::CheckUpdate),
+        item(s, "menu.help.reportissue").command(MenuCommand::ReportIssue),
+        item(s, "menu.help.logslocation").command(MenuCommand::LogsLocation),
     ]));
     vec![file, edit, project, tools, help]
 }
@@ -318,30 +449,30 @@ pub fn parts_context_menu(strings: &Strings, project: &UProject, part: &UPart) -
     let mut items = vec![item(strings, "context.part.delete").command(MenuCommand::PartDelete)];
     if is_wave {
         items.extend([
-            item(strings, "context.part.gotofile"),
-            item(strings, "context.part.replaceaudio"),
-            item(strings, "context.part.transcribe"),
+            item(strings, "context.part.gotofile").command(MenuCommand::PartGotoFile(part.id())),
+            item(strings, "context.part.replaceaudio").command(MenuCommand::PartReplaceAudio(part.id())),
+            item(strings, "context.part.transcribe").command(MenuCommand::PartTranscribe(part.id())),
         ]);
     } else {
         items.extend([
             item(strings, "context.part.rename").command(MenuCommand::PartRename(part.id())),
-            item(strings, "context.part.merge"),
-            item(strings, "context.part.split"),
-            item(strings, "context.part.applypitch").children(apply_pitch_sources(strings, project)),
+            item(strings, "context.part.merge").command(MenuCommand::PartMerge(part.id())),
+            item(strings, "context.part.split").command(MenuCommand::PartSplit(part.id())),
+            item(strings, "context.part.applypitch").children(apply_pitch_sources(strings, project, part.id())),
         ]);
     }
     entries(items)
 }
 
 /// `PartApplyPitchMenuItems`: wave parts by track and position, or a disabled placeholder.
-fn apply_pitch_sources(strings: &Strings, project: &UProject) -> Vec<MenuEntry> {
+fn apply_pitch_sources(strings: &Strings, project: &UProject, target: PartId) -> Vec<MenuEntry> {
     let mut waves: Vec<&UPart> = project.parts.iter().filter(|p| p.as_wave().is_some()).collect();
     waves.sort_by_key(|p| (p.track_no(), p.position()));
     let sources: Vec<MenuItem> = waves
         .into_iter()
         .map(|p| {
             let track_name = project.tracks.get(p.track_no()).map_or("", |t| t.track_name.as_str());
-            MenuItem::new(format!("{track_name} - {}", p.display_name()))
+            MenuItem::new(format!("{track_name} - {}", p.display_name())).command(MenuCommand::PartApplyPitch(target, p.id()))
         })
         .collect();
     if sources.is_empty() {
@@ -364,17 +495,25 @@ pub struct PopupLayout {
     icon_column: f32,
 }
 
+/// Fluent's `FlyoutThemeMaxWidth`: a longer header is cut off, without an ellipsis.
+const POPUP_MAX_WIDTH: f32 = 456.0;
+
 /// The Fluent `PART_IconPresenter`: 16 px with a 12 px right margin.
 const ICON_SIZE: f32 = 16.0;
 const ICON_MARGIN: f32 = 12.0;
 
 pub fn measure_text(window: &Window, text: &str, size: f32, family: &str) -> f32 {
+    // gpui shapes one line at a time; text read from files, such as a voicebank's YAML block
+    // scalar, can hold line breaks, and is as wide as its widest line.
+    if text.contains(['\n', '\r']) {
+        return text.split(['\n', '\r']).map(|line| measure_text(window, line, size, family)).fold(0.0, f32::max);
+    }
     if text.is_empty() {
         return 0.0;
     }
     let run = gpui::TextRun {
         len: text.len(),
-        font: gpui::font(family.to_string()),
+        font: kerned_font(family.to_string()),
         color: gpui::black(),
         background_color: None,
         underline: None,
@@ -406,6 +545,15 @@ impl PopupKind {
             PopupKind::Context => 24.0,
         }
     }
+
+    /// Where a submenu opens relative to the parent's right edge and the item's top, measured
+    /// on the original: a context submenu overlaps its parent by 5 px.
+    pub fn submenu_offset(self) -> (f32, f32) {
+        match self {
+            PopupKind::Menu => (0.0, -1.0),
+            PopupKind::Context => (-5.0, 0.0),
+        }
+    }
 }
 
 pub fn popup_layout(window: &Window, entries: &[MenuEntry], family: &str, kind: PopupKind) -> PopupLayout {
@@ -415,10 +563,10 @@ pub fn popup_layout(window: &Window, entries: &[MenuEntry], family: &str, kind: 
     let mut has_icon = false;
     let mut height = 2.0;
     for entry in entries {
+        height += entry.height();
         match entry {
-            MenuEntry::Separator => height += SEPARATOR_HEIGHT,
+            MenuEntry::Separator | MenuEntry::SeparatorRow => {}
             MenuEntry::Item(item) => {
-                height += ITEM_HEIGHT;
                 has_icon |= item.checked.is_some();
                 header_width = header_width.max(measure_text(window, &item.header, font_size::UI, family));
                 if let Some(gesture) = item.gesture {
@@ -429,11 +577,18 @@ pub fn popup_layout(window: &Window, entries: &[MenuEntry], family: &str, kind: 
             }
         }
     }
-    let gesture_column = gesture_width.map_or(0.0, |w| GESTURE_MARGIN + w);
+    // Measured on the original: a menu keeps the gesture's 24 px margin when no item has a
+    // gesture (the Help menu and the piano roll's Batch menu).
+    let gesture_column = match (kind, gesture_width) {
+        (_, Some(width)) => GESTURE_MARGIN + width,
+        (PopupKind::Menu, None) => GESTURE_MARGIN,
+        (PopupKind::Context, None) => 0.0,
+    };
     let chevron_column = if has_chevron { CHEVRON_COLUMN } else { 0.0 } + kind.extra_trailing();
     let padding_x = kind.padding_x();
     let icon_column = if has_icon { ICON_SIZE + ICON_MARGIN } else { 0.0 };
     let width = 2.0 + 2.0 * padding_x + icon_column + header_width.ceil() + gesture_column.ceil() + chevron_column;
+    let width = width.min(POPUP_MAX_WIDTH);
     PopupLayout { width, height, gesture_column, chevron_column, padding_x, icon_column }
 }
 
@@ -470,7 +625,7 @@ pub fn render_popup<V: 'static>(
         .border_color(theme.menu_border)
         .flex()
         .flex_col()
-        .font_family(style.family)
+        .ui_font(style.family)
         .text_size(px(font_size::UI))
         .line_height(px(line_height(font_size::UI)))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -481,6 +636,12 @@ pub fn render_popup<V: 'static>(
                 .h(px(SEPARATOR_HEIGHT))
                 .mx(px(2.0))
                 .bg(theme.separator)
+                .into_any_element(),
+            MenuEntry::SeparatorRow => div()
+                .h(px(ITEM_HEIGHT))
+                .flex_none()
+                .pt(px(SEPARATOR_ROW_LINE_TOP))
+                .child(div().h(px(SEPARATOR_HEIGHT)).mx(px(2.0)).bg(theme.separator))
                 .into_any_element(),
             MenuEntry::Item(item) => {
                 let selected = highlighted == Some(index) && item.enabled;
@@ -517,6 +678,9 @@ pub fn render_popup<V: 'static>(
                     row = row.child(div().flex_none().size(px(ICON_SIZE)).mr(px(ICON_MARGIN)).children(check));
                 }
                 row = row.child(div().flex_1().overflow_hidden().whitespace_nowrap().child(item.header.clone()));
+                if let Some(tip) = item.tooltip.clone() {
+                    row = row.tooltip(crate::views::dialogs::widgets::text_tip(theme, style.family, tip));
+                }
                 if let Some(background) = background {
                     row = row.bg(background);
                 }

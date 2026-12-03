@@ -17,8 +17,9 @@ use openutau_doc::DocManager;
 
 use super::message_box::{self, MessageBoxButtons};
 use super::text_box::{TextBox, TextBoxKey};
-use super::widgets::{bounds_probe, button, label, row_label, BoundsCell, ClickHandler, Look, FONT_SIZE, TOGGLE_HEIGHT};
+use super::widgets::{bounds_probe, button, label, row_label, BoundsCell, ClickHandler, Look, FONT_SIZE};
 use super::{DialogOptions, Placement};
+use crate::theme::UiFont;
 
 const WIDTH: f32 = 600.0;
 const HEIGHT: f32 = 300.0;
@@ -39,8 +40,9 @@ const CHIP_PADDING: (f32, f32) = (4.0, 2.0);
 const CHIP_RADIUS: f32 = 5.0;
 const CHIPS: [&str; 5] = ["⎵", ",", "\"", "↵", "字"];
 const BOTTOM_SPACING: f32 = 10.0;
-/// A ToggleSwitch with its texts hidden, as measured on the original.
-const SWITCH_WIDTH: f32 = 58.0;
+/// A ToggleSwitch with its texts hidden: the 40 px track and the 12 px column before the
+/// empty content, as measured on the original.
+const SWITCH_WIDTH: f32 = 52.0;
 const SWITCH_TRACK: (f32, f32) = (40.0, 20.0);
 const SWITCH_KNOB: f32 = 10.0;
 
@@ -416,7 +418,7 @@ impl Render for LyricsDialog {
             .size_full()
             .bg(theme.background)
             .text_color(theme.foreground)
-            .font_family(look.family)
+            .ui_font(look.family)
             .text_size(px(FONT_SIZE))
             .pt(px(MARGIN))
             .px(px(MARGIN))

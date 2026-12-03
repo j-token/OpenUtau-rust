@@ -70,7 +70,30 @@ pub fn to_text_encoding(encoding: &'static Encoding) -> TextEncoding {
 
 /// `new StreamReader(stream, encoding)`: a byte order mark overrides `encoding`.
 pub fn decode(bytes: &[u8], encoding: &'static Encoding) -> String {
-    encoding.decode(bytes).0.into_owned()
+    let (text, actual, had_errors) = encoding.decode(bytes);
+    if had_errors && actual == SHIFT_JIS {
+        return decode_cp932(bytes);
+    }
+    text.into_owned()
+}
+
+/// .NET's code page 932 on bytes Shift_JIS cannot map: a lead byte and the byte after it
+/// become the code page's default character together, where WHATWG keeps an ASCII trail byte.
+fn decode_cp932(bytes: &[u8]) -> String {
+    const DEFAULT_CHAR: char = '\u{30FB}';
+    let mut text = String::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let is_lead = matches!(bytes[i], 0x81..=0x9F | 0xE0..=0xFC);
+        let len = if is_lead && i + 1 < bytes.len() { 2 } else { 1 };
+        match SHIFT_JIS.decode_without_bom_handling_and_without_replacement(&bytes[i..i + len]) {
+            Some(decoded) => text.push_str(&decoded),
+            None if len == 2 => text.push(DEFAULT_CHAR),
+            None => text.push('\u{FFFD}'),
+        }
+        i += len;
+    }
+    text
 }
 
 pub fn read_text(path: &Path, encoding: &'static Encoding) -> std::io::Result<String> {
@@ -326,6 +349,15 @@ mod tests {
     #[test]
     fn utf8_bom_overrides_shift_jis() {
         assert_eq!(decode(b"\xEF\xBB\xBFname=a", SHIFT_JIS), "name=a");
+    }
+
+    #[test]
+    fn utf8_name_read_as_shift_jis_turns_an_unmapped_pair_into_one_middle_dot() {
+        let utf8_name = "_あ0.wav".as_bytes();
+
+        let decoded = decode(utf8_name, SHIFT_JIS);
+
+        assert_eq!(decoded, "_縺・.wav");
     }
 
     #[test]

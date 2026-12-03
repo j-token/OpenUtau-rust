@@ -37,6 +37,27 @@ pub(crate) fn probe(path: &Path, extension: &str) -> Result<ProbeInfo> {
     })
 }
 
+/// The default audio track's length summed from packet durations, for containers that do not
+/// state it; nothing is decoded.
+pub(crate) fn count_frames(path: &Path, extension: &str) -> Result<u64> {
+    let mut format = open(path, extension)?;
+    let track_id = format.default_track(TrackType::Audio).context("No audio track")?.id;
+    let mut frames = 0u64;
+    loop {
+        let packet = match format.next_packet() {
+            Ok(Some(packet)) => packet,
+            Ok(None) => break,
+            Err(Error::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(Error::ResetRequired) => break,
+            Err(e) => return Err(anyhow!("Failed to read audio: {e}")),
+        };
+        if packet.track_id == track_id {
+            frames += packet.dur.get();
+        }
+    }
+    Ok(frames)
+}
+
 /// Decodes the default audio track to interleaved f32. Undecodable packets are skipped.
 pub(crate) fn decode(path: &Path, extension: &str) -> Result<Vec<f32>> {
     let mut format = open(path, extension)?;

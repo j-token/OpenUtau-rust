@@ -412,6 +412,11 @@ impl DocManager {
     /// A new empty project, as the main window's "New" without a default template.
     pub fn new_project(&mut self) {
         self.load_project(ustx::create());
+        // The original loads `Ustx.Create()` without validating it, so its track has no
+        // runtime renderer until the first validation.
+        for track in &mut self.project.tracks {
+            track.render_settings_validated = false;
+        }
         self.recovered = false;
     }
 
@@ -436,6 +441,7 @@ impl DocManager {
         }
         let target = if path.is_empty() { self.project.file_path.clone() } else { path.to_string() };
         ustx::save(Path::new(&target), &mut self.project)?;
+        self.recovered = false;
         self.publish_notification(&Notification::SaveProject { path: path.to_string() });
         Ok(())
     }

@@ -6,7 +6,7 @@ mod data;
 pub mod g2p;
 pub mod pinyin;
 pub mod util;
-mod wanakana;
+pub mod wanakana;
 mod yaml_util;
 
 #[cfg(test)]

@@ -26,11 +26,13 @@ pub struct UExpressionDescriptor {
     pub default_value: f32,
     #[serde(rename = "_custom_default_value", skip_serializing_if = "Option::is_none")]
     pub custom_default_value_override: Option<f32>,
+    #[serde(deserialize_with = "crate::util::yaml_bool::deserialize")]
     pub is_flag: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub flag: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub options: Option<Vec<String>>,
+    #[serde(deserialize_with = "crate::util::yaml_bool::deserialize")]
     pub skip_output_if_default: bool,
 }
 

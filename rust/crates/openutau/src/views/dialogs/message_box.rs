@@ -2,10 +2,11 @@
 //! with the text centred above a 50 px row of buttons. URLs in the text become links, and
 //! `show_error` adds the details in an expander and a Copy button.
 
-use gpui::{div, prelude::*, px, App, ClipboardItem, Context, FocusHandle, Rgba, SharedString, Window};
+use gpui::{div, prelude::*, px, App, ClipboardItem, Context, FocusHandle, Rgba, SharedString, Window, WindowHandle};
 
-use super::widgets::{button, label, line_height_label, text_width, Look};
+use super::widgets::{button, label, line_height_label, text_line_height, text_width, Look};
 use super::{DialogOptions, Placement};
+use crate::theme::UiFont;
 
 const MIN_WIDTH: f32 = 300.0;
 const MIN_HEIGHT: f32 = 150.0;
@@ -20,12 +21,12 @@ const BUTTON_MIN_WIDTH: f32 = 80.0;
 const BUTTON_PADDING_X: f32 = 4.0;
 const EXPANDER_MARGIN_TOP: f32 = 20.0;
 /// The Fluent `Expander` as measured on the original: a 32 px header with a 1 px border, its
-/// text 9 px from the left edge and 9 px below the top, and the 14x7 chevron at 528,12; the
+/// text 9 px from the left edge and centred in the header, and the 14x7 chevron at 528,12; the
 /// content's border leaves out the top and pads the text 4 px. Offsets are from the header's
 /// outer corner.
 const EXPANDER_HEADER_HEIGHT: f32 = 32.0;
 const EXPANDER_BORDER: f32 = 1.0;
-const EXPANDER_HEADER_TEXT: (f32, f32) = (9.0, 9.0);
+const EXPANDER_HEADER_TEXT_LEFT: f32 = 9.0;
 const EXPANDER_CHEVRON: (f32, f32, f32, f32) = (528.0, 12.0, 14.0, 7.0);
 const EXPANDER_CONTENT_PADDING: f32 = 4.0;
 const DETAILS_WRAP_WIDTH: f32 = TEXT_MAX_WIDTH - 2.0 * (EXPANDER_BORDER + EXPANDER_CONTENT_PADDING);
@@ -50,6 +51,8 @@ pub enum MessageBoxButtons {
     YesNo,
     YesNoCancel,
     OkCopy,
+    /// `ShowModal`: a progress box the caller closes.
+    None,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -105,8 +108,13 @@ fn find_link_start(text: &str) -> Option<usize> {
 /// Greedy wrap at `max_width`, as `TextWrapping="Wrap"` does: lines break at the Unicode line
 /// break opportunities, such as after a space or a hyphen and before a backslash after a
 /// colon, and pieces wider than the line break between characters.
-fn wrap(window: &Window, text: &str, family: &str, max_width: f32) -> Vec<String> {
-    let measure = |s: &str| text_width(window, s.trim_end(), FONT_SIZE, family);
+pub(super) fn wrap(window: &Window, text: &str, family: &str, max_width: f32) -> Vec<String> {
+    wrap_sized(window, text, family, FONT_SIZE, max_width)
+}
+
+/// [`wrap`] for text of `size`.
+pub(super) fn wrap_sized(window: &Window, text: &str, family: &str, size: f32, max_width: f32) -> Vec<String> {
+    let measure = |s: &str| text_width(window, s.trim_end(), size, family);
     let mut lines = Vec::new();
     for paragraph in text.split('\n') {
         let paragraph = paragraph.trim_end_matches('\r');
@@ -143,6 +151,8 @@ fn wrap(window: &Window, text: &str, family: &str, max_width: f32) -> Vec<String
 enum Block {
     Lines(Vec<String>),
     Link(String),
+    /// The plain `Text` block of `ShowModal`, without the 22 px `LineHeight` of the panel.
+    PlainLines(Vec<String>),
 }
 
 struct Content {
@@ -175,6 +185,21 @@ fn layout(window: &Window, text: &str, family: &str, max_width: f32) -> Content 
     Content { blocks, width, height }
 }
 
+fn layout_plain(window: &Window, text: &str, family: &str) -> Content {
+    let lines = wrap(window, text, family, TEXT_MAX_WIDTH);
+    let width = lines.iter().map(|line| text_width(window, line.trim_end(), FONT_SIZE, family).ceil()).fold(0.0, f32::max);
+    let height = lines.iter().map(|line| text_line_height(line, FONT_SIZE)).sum();
+    Content { blocks: vec![Block::PlainLines(lines)], width, height }
+}
+
+/// The window size of a box without buttons and details: the text with its margin over the
+/// empty button row, at least the minimum size.
+fn plain_size(content: &Content) -> (f32, f32) {
+    let width = (content.width + 2.0 * TEXT_MARGIN).max(MIN_WIDTH);
+    let height = content_height(content.height, None, false).clamp(MIN_HEIGHT, MAX_HEIGHT);
+    (width, height)
+}
+
 fn button_captions(look: &Look, buttons: MessageBoxButtons) -> Vec<(&'static str, Option<MessageBoxResult>)> {
     use MessageBoxButtons as B;
     use MessageBoxResult as R;
@@ -200,7 +225,7 @@ fn default_result(buttons: MessageBoxButtons) -> MessageBoxResult {
     match buttons {
         MessageBoxButtons::Ok | MessageBoxButtons::OkCopy => MessageBoxResult::Ok,
         MessageBoxButtons::YesNo => MessageBoxResult::No,
-        MessageBoxButtons::OkCancel | MessageBoxButtons::YesNoCancel => MessageBoxResult::Cancel,
+        MessageBoxButtons::OkCancel | MessageBoxButtons::YesNoCancel | MessageBoxButtons::None => MessageBoxResult::Cancel,
     }
 }
 
@@ -272,9 +297,58 @@ pub fn show(
 /// chain as details.
 pub fn show_error(parent: &Window, cx: &mut App, look: Look, error: &anyhow::Error, message: &str) {
     let text = if message.is_empty() { error.to_string() } else { message.to_string() };
-    let details = format!("{error}\n\n{error:?}\n\n\n{}\n", crate::state::app_version());
+    let details = format!("{error}\n\n{error:?}\n\n{}\n", crate::state::app_version());
     let title = look.get("errors.caption");
     show(parent, cx, look, &text, title, MessageBoxButtons::OkCopy, Some(&details), Box::new(|_, _| {}));
+}
+
+/// `MessageBox.ShowModal`: `text` with no buttons, until the caller closes it with [`close`].
+/// `on_closed` runs when the user closes it instead.
+pub fn show_modal(parent: &Window, cx: &mut App, look: Look, text: &str, title: &str, on_closed: Box<dyn FnOnce(&mut App)>) -> Option<WindowHandle<MessageBox>> {
+    let content = layout_plain(parent, text, look.family);
+    let options = DialogOptions { title, size: plain_size(&content), resizable: false, placement: Placement::CenterScreen };
+    let text = text.to_string();
+    let handle = super::open_dialog(parent, cx, options, move |window, cx| {
+        let focus = cx.focus_handle();
+        window.focus(&focus);
+        MessageBox {
+            look,
+            text,
+            content,
+            details: None,
+            details_expanded: false,
+            buttons: MessageBoxButtons::None,
+            focus,
+            scroll: gpui::ScrollHandle::new(),
+            on_result: Some(Box::new(move |_, cx| on_closed(cx))),
+        }
+    })?;
+    let _ = handle.update(cx, |_, window, cx| {
+        let entity = cx.entity().downgrade();
+        super::on_closing(window, cx, move |_, cx| {
+            let _ = entity.update(cx, |this, cx| this.report(None, cx));
+        });
+    });
+    Some(handle)
+}
+
+/// `SetText` of a box from [`show_modal`], which resizes to the new text as `SizeToContent` does.
+pub fn set_text(handle: &WindowHandle<MessageBox>, text: &str, cx: &mut App) {
+    let _ = handle.update(cx, |this, window, cx| {
+        this.text = text.to_string();
+        this.content = layout_plain(window, text, this.look.family);
+        let (width, height) = plain_size(&this.content);
+        window.resize(gpui::size(px(width), px(height)));
+        cx.notify();
+    });
+}
+
+/// `Close` of a box from [`show_modal`], without running its `on_closed`.
+pub fn close(handle: &WindowHandle<MessageBox>, cx: &mut App) {
+    let _ = handle.update(cx, |this, window, _| {
+        this.on_result = None;
+        super::close(window);
+    });
 }
 
 impl MessageBox {
@@ -310,6 +384,11 @@ impl MessageBox {
                         div().h(px(LINE_HEIGHT)).child(line_height_label(line.clone(), FONT_SIZE, theme.foreground, LINE_HEIGHT))
                     }))
                     .into_any_element(),
+                Block::PlainLines(lines) => div()
+                    .flex()
+                    .flex_col()
+                    .children(lines.iter().map(|line| label(line.clone(), FONT_SIZE, theme.foreground)))
+                    .into_any_element(),
                 Block::Link(url) => {
                     let url_to_open = url.clone();
                     div()
@@ -343,8 +422,8 @@ impl MessageBox {
         } else {
             vec![(left, top), (chevron_width / 2.0, bottom), (right, top)]
         };
-        let (text_left, text_top) = EXPANDER_HEADER_TEXT;
         let header_text = look.get("errors.details");
+        let text_top = super::widgets::centered(EXPANDER_HEADER_HEIGHT, text_line_height(header_text, FONT_SIZE));
         let header = div()
             .id("details-header")
             .relative()
@@ -352,7 +431,7 @@ impl MessageBox {
             .h(px(EXPANDER_HEADER_HEIGHT))
             .border(px(EXPANDER_BORDER))
             .border_color(border)
-            .child(div().absolute().left(px(text_left - EXPANDER_BORDER)).top(px(text_top - EXPANDER_BORDER)).child(label(header_text, FONT_SIZE, theme.foreground)))
+            .child(div().absolute().left(px(EXPANDER_HEADER_TEXT_LEFT - EXPANDER_BORDER)).top(px(text_top - EXPANDER_BORDER)).child(label(header_text, FONT_SIZE, theme.foreground)))
             .child(
                 div()
                     .absolute()
@@ -396,11 +475,18 @@ impl Render for MessageBox {
         let viewport_height = f32::from(window.viewport_size().height);
         let height = content_height(self.content.height, details_height, self.details_expanded).max(viewport_height);
         let captions = button_captions(&look, self.buttons);
-        let buttons = div().h(px(BUTTON_ROW_HEIGHT)).flex_none().flex().justify_center().items_center().children(
-            captions.into_iter().enumerate().map(|(index, (caption, result))| {
+        let button_widths: Vec<f32> = captions
+            .iter()
+            .map(|(caption, _)| (text_width(window, caption, FONT_SIZE, look.family) + 2.0 * BUTTON_PADDING_X).ceil().max(BUTTON_MIN_WIDTH))
+            .collect();
+        let row_width: f32 = button_widths.iter().map(|width| width + 2.0 * BUTTON_MARGIN_X).sum();
+        // Centred as Avalonia rounds the arranged position, half pixels to even.
+        let row_left = ((f32::from(window.viewport_size().width) - row_width) / 2.0).round_ties_even().max(0.0);
+        let buttons = div().h(px(BUTTON_ROW_HEIGHT)).flex_none().flex().pl(px(row_left)).items_center().children(
+            captions.into_iter().zip(button_widths).enumerate().map(|(index, ((caption, result), width))| {
                 let on_click = cx.listener(move |this, _, window, cx| this.on_button(result, window, cx));
                 button(format!("message-box-button-{index}"), caption, true, &look, Box::new(on_click))
-                    .min_w(px(BUTTON_MIN_WIDTH))
+                    .w(px(width))
                     .mx(px(BUTTON_MARGIN_X))
             }),
         );
@@ -424,7 +510,7 @@ impl Render for MessageBox {
             .size_full()
             .bg(theme.background)
             .text_color(theme.foreground)
-            .font_family(look.family)
+            .ui_font(look.family)
             .text_size(px(FONT_SIZE))
             .child(scrolled)
             .child(super::widgets::scroll_indicator(self.scroll.clone()))

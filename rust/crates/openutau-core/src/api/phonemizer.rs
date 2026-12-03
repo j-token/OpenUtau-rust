@@ -242,13 +242,13 @@ pub fn unregister_where(predicate: impl Fn(&PhonemizerFactory) -> bool) {
 /// All factories in a stable order by tag, as the phonemizer menu shows them.
 pub fn all_factories() -> Vec<PhonemizerFactory> {
     let mut all = FACTORIES.read().clone();
-    all.sort_by(|a, b| ordinal_cmp(&a.tag, &b.tag));
+    all.sort_by(|a, b| tag_order(&a.tag, &b.tag));
     all
 }
 
-/// .NET's default string comparison is culture-aware; for the ASCII tags used here a
-/// case-insensitive comparison that falls back to ordinal reproduces its order.
-fn ordinal_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+/// .NET's default string comparison is culture-aware; for the ASCII tags and languages used here
+/// a case-insensitive comparison that falls back to ordinal reproduces its order.
+pub fn tag_order(a: &str, b: &str) -> std::cmp::Ordering {
     a.to_lowercase().cmp(&b.to_lowercase()).then_with(|| b.cmp(a))
 }
 

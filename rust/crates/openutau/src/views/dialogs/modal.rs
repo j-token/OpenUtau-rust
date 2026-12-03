@@ -62,9 +62,10 @@ pub fn show_dialog(dialog: NativeHandle, owner: NativeHandle, placement: Placeme
     if dialog == 0 || owner == 0 {
         return;
     }
-    native::set_owner(dialog, owner);
     if modal {
-        native::enable(owner, false);
+        set_modal_owner(dialog, owner);
+    } else {
+        native::set_owner(dialog, owner);
     }
     let (Some(dialog_visible), Some(owner_visible)) = (native::visible_frame(dialog), native::visible_frame(owner)) else {
         return;
@@ -79,10 +80,65 @@ pub fn show_dialog(dialog: NativeHandle, owner: NativeHandle, placement: Placeme
     native::move_visible_frame(dialog, dialog_visible, x + border, y);
 }
 
+/// `Show()` without an owner and `Topmost="True"`: the window stays above every other window,
+/// centred in its screen's work area as `CenterOwner` falls back to without an owner.
+pub fn show_topmost(window: NativeHandle) {
+    if window == 0 {
+        return;
+    }
+    native::set_topmost(window);
+    center_in_work_area(window);
+}
+
+/// `WindowStartupLocation="CenterScreen"` of a window shown without an owner.
+pub fn center_in_work_area(window: NativeHandle) {
+    if window == 0 {
+        return;
+    }
+    let (Some(visible), Some(area)) = (native::visible_frame(window), native::work_area(window)) else {
+        return;
+    };
+    let border = native::resize_border();
+    let (x, y) = centered_origin(area, avalonia_frame(visible, border));
+    native::move_visible_frame(window, visible, x + border, y);
+}
+
+/// `ShowToolWindow` of a window already open: back from the taskbar if minimized, then active.
+pub fn bring_to_front(window: NativeHandle) {
+    if window == 0 {
+        return;
+    }
+    native::restore_if_minimized(window);
+    native::activate(window);
+}
+
+/// Makes `dialog` an owned window of `owner` that takes the owner's input until it closes,
+/// without moving it.
+pub fn set_modal_owner(dialog: NativeHandle, owner: NativeHandle) {
+    if dialog == 0 || owner == 0 {
+        return;
+    }
+    native::set_owner(dialog, owner);
+    // A dialog opened by a press: disabling the owner takes its mouse capture, so the release
+    // would never reach it and its drag state would swallow the next press. It gets the
+    // release now, where Avalonia reports the lost capture.
+    native::release_captured_buttons(owner);
+    native::enable(owner, false);
+}
+
+pub fn owner(dialog: NativeHandle) -> NativeHandle {
+    if dialog == 0 { 0 } else { native::owner(dialog) }
+}
+
 /// The rectangle Avalonia centres: the visible frame with the invisible resize border on the
 /// left, right and bottom, which its windows have even when they cannot be resized.
 pub fn avalonia_frame(visible: Rect, border: i32) -> Rect {
     Rect { left: visible.left - border, top: visible.top, right: visible.right + border, bottom: visible.bottom + border }
+}
+
+/// The work area of the screen `window` is on, in screen pixels.
+pub fn work_area(window: NativeHandle) -> Option<Rect> {
+    native::work_area(window)
 }
 
 /// Gives the input back to the owner of `dialog`. Call it before the dialog window goes,
@@ -114,8 +170,21 @@ mod native {
     const DWMWA_EXTENDED_FRAME_BOUNDS: u32 = 9;
     const MONITOR_DEFAULTTONEAREST: u32 = 2;
     const SWP_NOSIZE: u32 = 0x0001;
+    const SWP_NOMOVE: u32 = 0x0002;
     const SWP_NOZORDER: u32 = 0x0004;
     const SWP_NOACTIVATE: u32 = 0x0010;
+    const VK_LBUTTON: i32 = 0x01;
+    const VK_RBUTTON: i32 = 0x02;
+    const VK_MBUTTON: i32 = 0x04;
+    const WM_LBUTTONUP: u32 = 0x0202;
+    const WM_RBUTTONUP: u32 = 0x0205;
+    const WM_MBUTTONUP: u32 = 0x0208;
+
+    #[repr(C)]
+    struct Point {
+        x: i32,
+        y: i32,
+    }
 
     #[repr(C)]
     struct MonitorInfo {
@@ -137,6 +206,22 @@ mod native {
         fn GetSystemMetrics(index: i32) -> i32;
         fn MonitorFromWindow(hwnd: NativeHandle, flags: u32) -> isize;
         fn GetMonitorInfoW(monitor: isize, info: *mut MonitorInfo) -> i32;
+        fn GetCapture() -> NativeHandle;
+        fn GetCursorPos(point: *mut Point) -> i32;
+        fn ScreenToClient(hwnd: NativeHandle, point: *mut Point) -> i32;
+        fn GetAsyncKeyState(key: i32) -> i16;
+        fn PostMessageW(hwnd: NativeHandle, message: u32, wparam: usize, lparam: isize) -> i32;
+        fn IsIconic(hwnd: NativeHandle) -> i32;
+        fn ShowWindow(hwnd: NativeHandle, command: i32) -> i32;
+    }
+
+    pub fn restore_if_minimized(hwnd: NativeHandle) {
+        const SW_RESTORE: i32 = 9;
+        unsafe {
+            if IsIconic(hwnd) != 0 {
+                ShowWindow(hwnd, SW_RESTORE);
+            }
+        }
     }
 
     #[link(name = "dwmapi")]
@@ -146,6 +231,11 @@ mod native {
 
     pub fn set_owner(dialog: NativeHandle, owner: NativeHandle) {
         unsafe { SetWindowLongPtrW(dialog, GWLP_HWNDPARENT, owner) };
+    }
+
+    pub fn set_topmost(hwnd: NativeHandle) {
+        const HWND_TOPMOST: NativeHandle = -1;
+        unsafe { SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE) };
     }
 
     pub fn owner(dialog: NativeHandle) -> NativeHandle {
@@ -158,6 +248,26 @@ mod native {
 
     pub fn activate(hwnd: NativeHandle) {
         unsafe { SetForegroundWindow(hwnd) };
+    }
+
+    /// Posts the button-up of each button still held while `hwnd` has the mouse capture, at
+    /// the pointer, as the window would get it from Windows.
+    pub fn release_captured_buttons(hwnd: NativeHandle) {
+        const BUTTON_RELEASES: [(i32, u32); 3] = [(VK_LBUTTON, WM_LBUTTONUP), (VK_RBUTTON, WM_RBUTTONUP), (VK_MBUTTON, WM_MBUTTONUP)];
+        if unsafe { GetCapture() } != hwnd {
+            return;
+        }
+        let mut pointer = Point { x: 0, y: 0 };
+        if unsafe { GetCursorPos(&mut pointer) == 0 || ScreenToClient(hwnd, &mut pointer) == 0 } {
+            return;
+        }
+        let position = ((pointer.y as u16 as isize) << 16) | pointer.x as u16 as isize;
+        for (key, release) in BUTTON_RELEASES {
+            let is_down = unsafe { GetAsyncKeyState(key) } < 0;
+            if is_down {
+                unsafe { PostMessageW(hwnd, release, 0, position) };
+            }
+        }
     }
 
     /// The invisible resize border of a sizable window: `SM_CXSIZEFRAME + SM_CXPADDEDBORDER`.
@@ -205,11 +315,14 @@ mod native {
     use super::{NativeHandle, Rect};
 
     pub fn set_owner(_: NativeHandle, _: NativeHandle) {}
+    pub fn set_topmost(_: NativeHandle) {}
     pub fn owner(_: NativeHandle) -> NativeHandle {
         0
     }
     pub fn enable(_: NativeHandle, _: bool) {}
     pub fn activate(_: NativeHandle) {}
+    pub fn restore_if_minimized(_: NativeHandle) {}
+    pub fn release_captured_buttons(_: NativeHandle) {}
     pub fn has_enabled_popup(_: NativeHandle) -> bool {
         false
     }

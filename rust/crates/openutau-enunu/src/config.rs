@@ -60,6 +60,7 @@ pub struct RawEnunuConfig {
     pub question_path: Option<String>,
     pub sample_rate: i32,
     pub frame_period: f64,
+    #[serde(deserialize_with = "openutau_core::util::yaml_bool::deserialize")]
     pub unload_subbanks: bool,
     pub extensions: Option<Value>,
 }

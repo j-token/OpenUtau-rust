@@ -878,7 +878,8 @@ fn round_trips_through_a_file() {
     assert_eq!(graph.nodes[0].get_string("abbr"), Some(CUSTOM));
     assert_eq!(graph.links.len(), 1);
     assert_eq!(loaded.expressions.iter().map(|e| e.abbr.as_str()).collect::<Vec<_>>(), [CUSTOM, abbr::DYN]);
-    assert!(text.starts_with(
+    assert_eq!(text.contains("\r\n"), cfg!(windows));
+    assert!(text.replace("\r\n", "\n").starts_with(
         "format: openutau_expression_graph\nversion: 1\ngraph:\n  id: mine\n  name: Mine\n  renderer: CLASSIC\n  nodes:\n  - {id: 1, type: curve_input, abbr: brx, x: 0, y: 0}\n  - {id: 2, type: curve_output, abbr: dyn, x: 200, y: 0}\n  links:\n  - {from: 1, to: 2, to_port: value}\nexpressions:\n- name: breathiness\n"
     ), "{text}");
 }

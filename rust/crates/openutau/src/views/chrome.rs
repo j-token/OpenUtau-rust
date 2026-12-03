@@ -101,6 +101,11 @@ pub enum HeaderPart {
     Fx,
     Volume,
     Pan,
+    /// The `TextBlock`s showing the volume and the pan, where a double click edits the value.
+    VolumeValue,
+    PanValue,
+    /// The avatar column, which drags the track to another place.
+    MoveHandle,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -145,6 +150,8 @@ impl ScrollGeometry {
         };
         let travel = track_length - thumb_length;
         let offset = if range.max > 0.0 { (travel as f64 * (range.value / range.max).clamp(0.0, 1.0)) as f32 } else { 0.0 };
+        // Layout rounding places the thumb on whole pixels.
+        let (offset, thumb_length) = (offset.round(), thumb_length.round());
         if horizontal {
             ScrollGeometry {
                 line_up: Rect::new(bounds.x, bounds.y, SCROLL_BUTTON, bounds.h),
@@ -361,15 +368,25 @@ pub struct HeaderGeometry {
     pub pan: Rect,
     pub pan_text_x: f32,
     pub fader_center_y: f32,
+    pub volume_value: Rect,
+    pub pan_value: Rect,
+    pub move_handle: Rect,
 }
+
+/// The grid columns of the volume and pan values, `ColumnDefinitions="3,2*,2,28,5,*,2,26"`.
+const VOLUME_VALUE_WIDTH: f32 = 28.0;
+const PAN_VALUE_WIDTH: f32 = 26.0;
 
 impl HeaderGeometry {
     pub fn new(top: f32, track_height: f64) -> Self {
         let rows = HeaderRows::for_height(track_height);
         let frame = Rect::new(1.0, top + 1.0, HEADER_WIDTH - 2.0, track_height as f32 - 2.0);
         let inner_top = frame.y + 1.0;
+        let inner_height = frame.h - 2.0;
         let avatar_size = (track_height as f32 - 4.0).min(100.0);
-        let avatar = Rect::new(2.0, inner_top, avatar_size + 1.0, avatar_size + 1.0);
+        // The bordered image is measured within the grid row, so its bottom border sits inside
+        // the frame rather than on the frame's own bottom line.
+        let avatar = Rect::new(2.0, inner_top, avatar_size + 1.0, (avatar_size + 1.0).min(inner_height));
         let grid_x = avatar.x + avatar.w;
         let button = |row_top: f32, x0: f32, x1: f32| Rect::new(x0 + 1.0, row_top + 1.0, x1 - x0 - 2.0, HEADER_BUTTON);
 
@@ -404,8 +421,12 @@ impl HeaderGeometry {
         let volume_x = grid_x + 3.0;
         let volume_w = star * 2.0 / 3.0;
         let volume_text_x = volume_x + volume_w + 2.0;
-        let pan_x = volume_text_x + 28.0 + 5.0;
+        let pan_x = volume_text_x + VOLUME_VALUE_WIDTH + 5.0;
         let pan_w = star / 3.0;
+        let pan_text_x = pan_x + pan_w + 2.0;
+        let fader_center_y = fader_top + HEADER_BUTTON / 2.0;
+        let value_height = line_height(font_size::FADER_VALUE);
+        let value_top = fader_center_y - value_height / 2.0;
         HeaderGeometry {
             frame,
             avatar,
@@ -422,8 +443,11 @@ impl HeaderGeometry {
             volume: Rect::new(volume_x, fader_top, volume_w, HEADER_BUTTON),
             volume_text_x,
             pan: Rect::new(pan_x, fader_top, pan_w, HEADER_BUTTON),
-            pan_text_x: pan_x + pan_w + 2.0,
-            fader_center_y: fader_top + HEADER_BUTTON / 2.0,
+            pan_text_x,
+            fader_center_y,
+            volume_value: Rect::new(volume_text_x, value_top, VOLUME_VALUE_WIDTH, value_height),
+            pan_value: Rect::new(pan_text_x, value_top, PAN_VALUE_WIDTH, value_height),
+            move_handle: Rect::new(avatar.x, inner_top, avatar.w, frame.h - 2.0),
         }
     }
 
@@ -440,6 +464,9 @@ impl HeaderGeometry {
             (self.renderer, HeaderPart::Renderer),
             (Some(self.volume), HeaderPart::Volume),
             (Some(self.pan), HeaderPart::Pan),
+            (Some(self.volume_value), HeaderPart::VolumeValue),
+            (Some(self.pan_value), HeaderPart::PanValue),
+            (Some(self.move_handle), HeaderPart::MoveHandle),
         ];
         candidates
             .iter()
@@ -532,9 +559,7 @@ fn track_header(layer: &mut Layer, input: &HeaderInput, track_no: usize, track: 
     let border = if selected { color.accent } else { theme.neutral_accent_semi };
     layer.bordered(g.frame, Rgba::default(), 2.0, 1.0, border);
 
-    let avatar = g.avatar;
-    layer.rect(Rect::new(avatar.x + avatar.w - 1.0, avatar.y, 1.0, avatar.h - 1.0), theme.neutral_accent_semi);
-    layer.rect(Rect::new(avatar.x, avatar.y + avatar.h - 1.0, avatar.w - 1.0, 1.0), theme.neutral_accent_semi);
+    avatar_border(layer, g.avatar, theme.neutral_accent_semi);
 
     let part_hit = |part: HeaderPart| Some(Hit::TrackHeader(track_no, part));
     let clear_button = |layer: &mut Layer, rect: Rect, part: HeaderPart, text: &str| {
@@ -581,7 +606,7 @@ fn track_header(layer: &mut Layer, input: &HeaderInput, track_no: usize, track: 
     layer.rounded(g.solo, toggle_background(HeaderPart::Solo, track.solo), Corners::all(4.0));
     layer.icon(&icons::SOLO, g.solo.x, g.solo.y, theme.foreground);
 
-    let fx_on = track.mix_fx.is_some();
+    let fx_on = track.mix_fx.as_ref().is_some_and(|fx| fx.enabled);
     let fx_background = if input.pressed == part_hit(HeaderPart::Fx) {
         Some(theme.neutral_accent_pointer_over)
     } else if input.hover == part_hit(HeaderPart::Fx) {
@@ -606,6 +631,24 @@ fn track_header(layer: &mut Layer, input: &HeaderInput, track_no: usize, track: 
     let value_top = text_top(g.volume.y, g.volume.h, font_size::FADER_VALUE);
     layer.text(g.volume_text_x, value_top, volume_text(track.volume), font_size::FADER_VALUE, theme.foreground);
     layer.text(g.pan_text_x, value_top, pan_text(track.pan), font_size::FADER_VALUE, theme.foreground);
+}
+
+/// The avatar's `BorderThickness="0,0,1,1" CornerRadius="0,0,2,0"`: right and bottom lines
+/// joined by a rounded corner.
+fn avatar_border(layer: &mut Layer, avatar: Rect, color: Rgba) {
+    const RADIUS: f32 = 2.5;
+    let right = avatar.x + avatar.w;
+    let bottom = avatar.y + avatar.h;
+    layer.rect(Rect::new(right - 1.0, avatar.y, 1.0, bottom - 3.0 - avatar.y), color);
+    layer.rect(Rect::new(avatar.x, bottom - 1.0, right - 3.0 - avatar.x, 1.0), color);
+    let (center_x, center_y) = (right - 3.0, bottom - 3.0);
+    let arc = (0..=6)
+        .map(|step| {
+            let angle = step as f32 / 6.0 * std::f32::consts::FRAC_PI_2;
+            (center_x + RADIUS * angle.cos(), center_y + RADIUS * angle.sin())
+        })
+        .collect();
+    layer.polyline(arc, 1.0, color);
 }
 
 /// `Slider.fader`: a 2 px track split by a 16x6 thumb; the gaps beside the thumb were
@@ -645,9 +688,13 @@ fn phonemizer_tag(track: &UTrack) -> String {
     }
 }
 
+/// `RendererSettings.Renderer`, which only validation sets: none, an empty button, before it.
 /// Without a loaded singer the renderer is the sine fallback when `PlaySineWhenNoSinger` is on,
-/// and none, an empty button, otherwise.
+/// and none otherwise.
 fn renderer_label(track: &UTrack) -> String {
+    if !track.render_settings_validated {
+        return String::new();
+    }
     if !track.singer_loaded() {
         let play_sine = openutau_core::util::preferences::get().play_sine_when_no_singer;
         return if play_sine { "SINE".into() } else { String::new() };
@@ -701,6 +748,21 @@ mod tests {
         assert!(g.renderer.is_some() && g.more.is_none());
         assert_eq!(g.fader_center_y, 140.5);
         assert_eq!(g.volume.x, 106.0);
+    }
+
+    #[test]
+    fn avatar_border_stays_inside_the_frame_of_a_default_header() {
+        let g = HeaderGeometry::new(80.0, 104.0);
+
+        assert_eq!(g.frame.y + g.frame.h, 183.0);
+        assert_eq!(g.avatar.y + g.avatar.h, 182.0);
+    }
+
+    #[test]
+    fn a_track_shows_no_renderer_before_validation() {
+        let track = UTrack::named("Track1");
+
+        assert_eq!(renderer_label(&track), "");
     }
 
     #[test]

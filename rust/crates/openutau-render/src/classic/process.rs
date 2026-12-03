@@ -3,10 +3,21 @@
 use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
 pub(crate) const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// `ProcessRunner.DebugSwitch`: the tools' standard output is logged too while it is set,
+/// which the developer window does while it is open.
+pub static DEBUG_SWITCH: AtomicBool = AtomicBool::new(false);
+
+/// .NET's `ManagedThreadId`, which the log lines carry: the number in the thread's id.
+fn thread_number() -> String {
+    let id = format!("{:?}", thread::current().id());
+    id.chars().filter(char::is_ascii_digit).collect()
+}
 
 /// Runs `file` with a command line in .NET argument syntax and returns its stdout and stderr,
 /// followed by `Exit code N` or `Killed due to timeout.`.
@@ -35,14 +46,18 @@ pub(crate) fn run(file: &Path, args: &str, work_dir: Option<&Path>, timeout: Dur
         text
     });
 
+    let thread = thread_number();
     let started = Instant::now();
     let status = loop {
         if let Some(status) = child.try_wait()? {
             break Some(status);
         }
         if started.elapsed() >= timeout {
-            log::warn!("ProcessRunner >>> Timeout, killing {}", file.display());
-            let _ = child.kill();
+            log::warn!("ProcessRunner >>> [thread-{thread}] Timeout, killing...");
+            match child.kill() {
+                Ok(()) => log::warn!("ProcessRunner >>> [thread-{thread}] Killed."),
+                Err(e) => log::error!("ProcessRunner >>> [thread-{thread}] Failed to kill\n{e}"),
+            }
             let _ = child.wait();
             break None;
         }
@@ -50,8 +65,13 @@ pub(crate) fn run(file: &Path, args: &str, work_dir: Option<&Path>, timeout: Dur
     };
     let mut output = out_reader.join().unwrap_or_default();
     let errors = err_reader.join().unwrap_or_default();
+    if DEBUG_SWITCH.load(Ordering::Relaxed) {
+        for line in output.lines() {
+            log::info!("ProcessRunner >>> [thread-{thread}] {line}");
+        }
+    }
     for line in errors.lines() {
-        log::error!("ProcessRunner >>> {line}");
+        log::error!("ProcessRunner >>> [thread-{thread}] {line}");
     }
     output.push_str(&errors);
     match status {

@@ -3,7 +3,7 @@
 //! to this one; a phoneme expression sets every phoneme the pointer passed over.
 
 use openutau_core::ustx::{NoteId, UExpressionDescriptor, UExpressionType, UProject, UVoicePart};
-use openutau_doc::commands::{SetCurveCommand, SetPhonemeExpressionCommand};
+use openutau_doc::commands::{MaskedCurveCommand, SetCurveCommand, SetPhonemeExpressionCommand};
 use openutau_doc::UCommand;
 
 use crate::views::note_edit;
@@ -98,9 +98,10 @@ pub struct ExpContext<'a> {
 pub fn update(ctx: &ExpContext, edit: &mut ExpEdit, modifiers: ExpModifiers, point: (f64, f64)) -> Vec<Box<dyn UCommand>> {
     let commands = match (edit.reset, ctx.descriptor.kind) {
         (true, UExpressionType::Curve) => reset_curve(ctx, edit, point),
-        (true, UExpressionType::MaskedCurve) | (false, UExpressionType::MaskedCurve) => vec![],
+        (true, UExpressionType::MaskedCurve) => clear_masked_curve(ctx, edit, point),
         (true, _) => reset_phonemes(ctx, edit, point),
         (false, UExpressionType::Curve) => set_curve(ctx, edit, modifiers, point),
+        (false, UExpressionType::MaskedCurve) => set_masked_curve(ctx, edit, modifiers, point),
         (false, _) => set_phonemes(ctx, edit, modifiers, point),
     };
     edit.last = point;
@@ -110,23 +111,50 @@ pub fn update(ctx: &ExpContext, edit: &mut ExpEdit, modifiers: ExpModifiers, poi
     commands
 }
 
-fn set_curve(ctx: &ExpContext, edit: &mut ExpEdit, modifiers: ExpModifiers, point: (f64, f64)) -> Vec<Box<dyn UCommand>> {
+/// `UpdateCurveExp`: the line from the last point to this one, `(last_x, last_y, x, y)`.
+/// Masked curves keep fractional values; curves round to integers.
+fn curve_line(ctx: &ExpContext, edit: &mut ExpEdit, modifiers: ExpModifiers, point: (f64, f64), masked: bool) -> (i32, f64, i32, f64) {
     let d = ctx.descriptor;
-    let value = |p: (f64, f64)| (d.min as f64 + (d.max - d.min) as f64 * (1.0 - p.1 / ctx.height)).round();
+    let value = |p: (f64, f64)| {
+        let value = d.min as f64 + (d.max - d.min) as f64 * (1.0 - p.1 / ctx.height);
+        if masked {
+            value
+        } else {
+            value.round()
+        }
+    };
     let tick = |p: (f64, f64)| note_edit::point_to_tick(ctx.vm, p.0);
     if modifiers.shift != edit.shift_was_held {
         edit.first = point;
     }
-    let (last_x, x, last_y, y) = if modifiers.ctrl_shift {
-        (tick(edit.first), tick(edit.last), value(edit.last), value(edit.last))
+    if modifiers.ctrl_shift {
+        (tick(edit.first), value(edit.last), tick(edit.last), value(edit.last))
     } else if modifiers.shift {
         edit.start_value = value(edit.first);
-        (tick(edit.last), tick(point), value(edit.first), value(edit.first))
+        (tick(edit.last), value(edit.first), tick(point), value(edit.first))
     } else {
-        (tick(edit.last), tick(point), value(edit.last), value(point))
-    };
-    let command = SetCurveCommand::new(ctx.project, ctx.part.id, &d.abbr, x, y as i32, last_x, last_y as i32, true);
+        (tick(edit.last), value(edit.last), tick(point), value(point))
+    }
+}
+
+fn set_curve(ctx: &ExpContext, edit: &mut ExpEdit, modifiers: ExpModifiers, point: (f64, f64)) -> Vec<Box<dyn UCommand>> {
+    let (last_x, last_y, x, y) = curve_line(ctx, edit, modifiers, point, false);
+    let command = SetCurveCommand::new(ctx.project, ctx.part.id, &ctx.descriptor.abbr, x, y as i32, last_x, last_y as i32, true);
     vec![Box::new(command)]
+}
+
+/// `SetMaskedCurveCommand` along the line, cut to the part.
+fn set_masked_curve(ctx: &ExpContext, edit: &mut ExpEdit, modifiers: ExpModifiers, point: (f64, f64)) -> Vec<Box<dyn UCommand>> {
+    let (last_x, last_y, x, y) = curve_line(ctx, edit, modifiers, point, true);
+    let command = MaskedCurveCommand::set(ctx.project, ctx.part.id, &ctx.descriptor.abbr, last_x, last_y as f32, x, y as f32, true);
+    vec![Box::new(command)]
+}
+
+/// Erasing a masked curve removes its values: it has no default to reset to.
+fn clear_masked_curve(ctx: &ExpContext, edit: &ExpEdit, point: (f64, f64)) -> Vec<Box<dyn UCommand>> {
+    let last_x = note_edit::point_to_tick(ctx.vm, edit.last.0);
+    let x = note_edit::point_to_tick(ctx.vm, point.0);
+    vec![Box::new(MaskedCurveCommand::clear(ctx.project, ctx.part.id, &ctx.descriptor.abbr, last_x, x))]
 }
 
 fn locked(ctx: &ExpContext, phoneme: usize) -> bool {
@@ -243,6 +271,56 @@ mod tests {
         assert_eq!(move_modifiers(CURVE_LINE_TOOL, false), ExpModifiers { shift: false, ctrl_shift: true });
         assert_eq!(move_modifiers(CURVE_LINE_TOOL, true), ExpModifiers { shift: true, ctrl_shift: false });
         assert_eq!(move_modifiers(CURVE_PEN_TOOL, false), ExpModifiers::default());
+    }
+
+    fn masked_project() -> (UProject, NotesViewModel, UExpressionDescriptor) {
+        let mut project = UProject::default();
+        let mut part = UVoicePart::default();
+        part.duration = 1920;
+        let part_id = part.id;
+        project.parts.push(openutau_core::ustx::UPart::Voice(part));
+        let mut vm = NotesViewModel::new(part_id, 0);
+        vm.tick_width = 1.0;
+        vm.tick_offset = 0.0;
+        (project, vm, UExpressionDescriptor::masked_curve("tension", "tenc", 0.0, 100.0, 0.0))
+    }
+
+    fn drag(project: &mut UProject, vm: &NotesViewModel, descriptor: &UExpressionDescriptor, reset: bool, from: (f64, f64), to: (f64, f64)) {
+        let mut edit = ExpEdit::new(reset, from);
+        let commands = {
+            let project: &UProject = project;
+            let part = vm.part(project).unwrap();
+            let ctx = ExpContext { vm, project, part, descriptor, selection: &[], lock_unselected: false, height: 100.0 };
+            update(&ctx, &mut edit, ExpModifiers::default(), to)
+        };
+        for mut command in commands {
+            command.execute(project);
+        }
+    }
+
+    #[test]
+    fn drawing_a_masked_curve_keeps_fractional_values_along_the_line() {
+        let (mut project, vm, descriptor) = masked_project();
+
+        drag(&mut project, &vm, &descriptor, false, (0.0, 50.0), (100.0, 24.5));
+
+        let curve = vm.part(&project).unwrap().masked_curve("tenc").unwrap();
+        assert_eq!(curve.try_sample(0.0), Some(50.0));
+        assert_eq!(curve.try_sample(100.0), Some(75.5));
+        assert_eq!(curve.try_sample(200.0), None);
+    }
+
+    #[test]
+    fn erasing_a_masked_curve_removes_its_values() {
+        let (mut project, vm, descriptor) = masked_project();
+        drag(&mut project, &vm, &descriptor, false, (0.0, 50.0), (200.0, 50.0));
+
+        drag(&mut project, &vm, &descriptor, true, (50.0, 0.0), (100.0, 0.0));
+
+        let curve = vm.part(&project).unwrap().masked_curve("tenc").unwrap();
+        assert_eq!(curve.try_sample(0.0), Some(50.0));
+        assert_eq!(curve.try_sample(75.0), None);
+        assert_eq!(curve.try_sample(150.0), Some(50.0));
     }
 
     #[test]

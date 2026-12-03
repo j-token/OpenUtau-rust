@@ -55,11 +55,31 @@ pub fn auto_widths(window: &Window, look: &Look, headers: &[&str], rows: &[Vec<S
         .collect()
 }
 
+/// `*` columns sharing `total`, each ending on the whole pixel its exact share rounds to, as
+/// the layout rounding of the original places them.
+pub fn star_widths(total: f32, count: usize) -> Vec<f32> {
+    let boundary = |index: usize| (total * index as f32 / count as f32).round();
+    (0..count).map(|index| boundary(index + 1) - boundary(index)).collect()
+}
+
 pub fn header_row(headers: &[&str], widths: &[f32], look: &Look) -> Div {
+    header_row_with_separators(headers, widths, look, |_| true)
+}
+
+/// The header of a grid whose `*` columns fill it. The original shows no separator after the
+/// last column, as no filler column follows it, and none after the first either: the
+/// EditSubbanks grid of the original, its only all-`*` grid, draws only the middle ones.
+pub fn star_header_row(headers: &[&str], widths: &[f32], look: &Look) -> Div {
+    let last = headers.len().saturating_sub(1);
+    header_row_with_separators(headers, widths, look, |column| column != 0 && column != last)
+}
+
+fn header_row_with_separators(headers: &[&str], widths: &[f32], look: &Look, separator_visible: impl Fn(usize) -> bool) -> Div {
     let theme = look.theme;
     let height = HEADER_HEIGHT - SEPARATOR_WIDTH;
     let mut row = div().flex_none().flex().h(px(height)).bg(theme.palette.background_pointer_over);
-    for (header, width) in headers.iter().zip(widths) {
+    for (column, (header, width)) in headers.iter().zip(widths).enumerate() {
+        let separator_color = if separator_visible(column) { grid_lines(look) } else { theme.palette.background_pointer_over };
         let cell = div()
             .flex_none()
             .w(px(*width))
@@ -68,7 +88,7 @@ pub fn header_row(headers: &[&str], widths: &[f32], look: &Look) -> Div {
             .pl(px(HEADER_PADDING_LEFT))
             .overflow_hidden()
             .child(div().flex_1().child(row_label(SharedString::from(header.to_string()), FONT_SIZE, theme.foreground, height)))
-            .child(div().flex_none().w(px(SEPARATOR_WIDTH)).h_full().bg(grid_lines(look)));
+            .child(div().flex_none().w(px(SEPARATOR_WIDTH)).h_full().bg(separator_color));
         row = row.child(cell);
     }
     row
@@ -82,21 +102,36 @@ pub fn header_separator(look: &Look) -> Div {
 pub fn cells(texts: Vec<String>, widths: &[f32], height: f32, look: &Look) -> Div {
     let mut row = div().flex().h(px(height));
     for (text, width) in texts.into_iter().zip(widths) {
-        row = row.child(
-            div()
-                .flex_none()
-                .w(px(*width))
-                .px(px(CELL_PADDING_X))
-                .overflow_hidden()
-                .child(row_label(text, FONT_SIZE, look.theme.foreground, height)),
-        );
+        row = row.child(cell(text, *width, height, look));
     }
     row
+}
+
+pub fn cell(text: String, width: f32, height: f32, look: &Look) -> Div {
+    div()
+        .flex_none()
+        .w(px(width))
+        .h(px(height))
+        .px(px(CELL_PADDING_X))
+        .overflow_hidden()
+        .child(row_label(text, FONT_SIZE, look.theme.foreground, height))
+}
+
+/// The focus rectangle of the grid's current cell while it is not being edited.
+pub const CURRENT_CELL_BORDER: f32 = 2.0;
+
+pub fn current_cell_border(look: &Look) -> Div {
+    div().absolute().inset_0().border(px(CURRENT_CELL_BORDER)).border_color(look.theme.foreground)
 }
 
 /// `DataGridRowSelectedBackground`: the accent at 0.4, or 0.6 while the grid has focus.
 pub fn selected_background(look: &Look, focused: bool) -> Rgba {
     crate::theme::with_opacity(look.theme.system_accent, if focused { 0.6 } else { 0.4 })
+}
+
+/// The selected row under the pointer, measured on the original's oto grid.
+pub fn selected_hover_background(look: &Look) -> Rgba {
+    crate::theme::with_opacity(look.theme.system_accent, 0.8)
 }
 
 pub fn hover_background(look: &Look) -> Rgba {

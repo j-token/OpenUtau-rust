@@ -38,6 +38,42 @@ pub enum ToolbarButton {
     NoteParams,
 }
 
+impl ToolbarButton {
+    /// The string key of the button's `ToolTip.Tip`; the pen tool keeps its own while it shows
+    /// the pen plus glyph.
+    pub fn tip_key(self) -> &'static str {
+        const TOOLS: [&str; TOOL_COUNT as usize] = [
+            "pianoroll.tool.selectionv2",
+            "pianoroll.tool.penv2",
+            "pianoroll.tool.eraser",
+            "pianoroll.tool.knife",
+            "pianoroll.tool.pitchpoint",
+            "pianoroll.tool.drawpitch",
+            "pianoroll.tool.pitchline",
+            "pianoroll.tool.pitchscurve",
+            "pianoroll.tool.pitchesinewave",
+            "pianoroll.tool.pitchsmoothen",
+        ];
+        match self {
+            ToolbarButton::Tips => "pianoroll.toggle.tips",
+            ToolbarButton::Tool(index) => TOOLS[index.clamp(0, TOOL_COUNT - 1) as usize],
+            ToolbarButton::PitchOverwrite => "pianoroll.toggle.overwritepitch",
+            ToolbarButton::Vibrato => "pianoroll.toggle.vibrato",
+            ToolbarButton::Pitch => "pianoroll.toggle.pitch",
+            ToolbarButton::FinalPitch => "pianoroll.toggle.finalpitch",
+            ToolbarButton::Waveform => "pianoroll.toggle.waveform",
+            ToolbarButton::Phoneme => "pianoroll.toggle.phoneme",
+            ToolbarButton::Expressions => "pianoroll.toggle.expressions",
+            ToolbarButton::PhonemizerTags => "pianoroll.toggle.phonemizer",
+            ToolbarButton::PlayTone => "pianoroll.toggle.tone",
+            ToolbarButton::Snap => "pianoroll.toggle.snap",
+            ToolbarButton::SnapDiv => "pianoroll.snapdiv",
+            ToolbarButton::Key => "pianoroll.key",
+            ToolbarButton::NoteParams => "pianoroll.toggle.noteparams",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct ToolbarItem {
     pub button: ToolbarButton,

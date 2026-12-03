@@ -108,7 +108,7 @@ impl ExpressionGraphFile {
     }
 
     pub fn save(&self, path: &Path) -> Result<(), GraphFileError> {
-        std::fs::write(path, self.to_yaml())?;
+        std::fs::write(path, openutau_core::util::with_platform_newlines(&self.to_yaml()).as_bytes())?;
         Ok(())
     }
 

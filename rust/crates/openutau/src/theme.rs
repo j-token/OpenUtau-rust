@@ -111,18 +111,31 @@ impl Palette {
         }
     }
 
-    /// CustomTheme.axaml before a custom theme file is applied.
+    /// CustomTheme.axaml before a custom theme file is applied. It has no `WarningColor`, so the
+    /// `WarningBrush` that binds it paints nothing.
     pub fn custom_defaults() -> Self {
-        Palette { border: rgb(0x707070), ..Palette::light() }
+        Palette { border: rgb(0x707070), warning: Rgba { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }, ..Palette::light() }
     }
 
+    /// `App.SetTheme`. While the theme editor is open its colors apply instead, as it writes
+    /// them straight into the app's resources.
     pub fn for_theme_name(name: &str) -> Self {
+        if let Some(edited) = *EDITED_PALETTE.lock() {
+            return edited;
+        }
         match name {
             "Light" => Palette::light(),
             "Dark" => Palette::dark(),
-            _ => Palette::custom_defaults(),
+            _ => crate::custom_theme::load(name).map_or_else(Palette::custom_defaults, |yaml| yaml.palette()),
         }
     }
+}
+
+static EDITED_PALETTE: parking_lot::Mutex<Option<Palette>> = parking_lot::Mutex::new(None);
+
+/// The theme editor's colors, or `None` once it closes.
+pub fn set_edited_palette(palette: Option<Palette>) {
+    *EDITED_PALETTE.lock() = palette;
 }
 
 pub fn with_opacity(color: Rgba, opacity: f32) -> Rgba {
@@ -288,6 +301,28 @@ pub fn ui_font_family(strings: &crate::i18n::Strings) -> &'static str {
         .find(|f| installed.contains(f))
         .unwrap_or("Segoe UI")
 }
+
+/// The original shapes with HarfBuzz, which kerns. gpui gives DirectWrite an empty typography
+/// for a font that names no features, and DirectWrite then lays the glyphs out unkerned.
+pub fn font_features() -> gpui::FontFeatures {
+    gpui::FontFeatures(std::sync::Arc::new(vec![("kern".into(), 1)]))
+}
+
+pub fn kerned_font(family: impl Into<gpui::SharedString>) -> gpui::Font {
+    gpui::Font { features: font_features(), ..gpui::font(family) }
+}
+
+pub trait UiFont: gpui::Styled + Sized {
+    /// `font_family`, kerned as the original is, for this element and the text inside it.
+    fn ui_font(mut self, family: impl Into<gpui::SharedString>) -> Self {
+        let text = self.text_style().get_or_insert_with(Default::default);
+        text.font_family = Some(family.into());
+        text.font_features = Some(font_features());
+        self
+    }
+}
+
+impl<T: gpui::Styled> UiFont for T {}
 
 pub mod font_size {
     /// Styles.axaml: TextBlock, Button, MenuItem, ComboBox.

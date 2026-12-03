@@ -1,12 +1,18 @@
 //! The part and track edits of `TracksViewModel` and `TrackHeaderViewModel`.
 
+use openutau_core::api;
 use openutau_core::ustx::part::next_part_id;
-use openutau_core::ustx::{PartId, UPart, UProject, UTrack, UVoicePart};
+use openutau_core::ustx::{
+    MissingSinger, PartId, SingerRef, UCurve, UExpressionDescriptor, UPart, UProject, URenderSettings, UTrack, UVoicePart,
+};
+use openutau_core::util::preferences;
 use openutau_doc::commands::{
     AddPartCommand, AddTrackCommand, MovePartCommand, MoveTrackCommand, PartFadeCommand, RemovePartCommand,
-    RemoveTrackCommand, ResizeVoicePartCommand, ResizeWavePartCommand,
+    RemoveTrackCommand, ResizeVoicePartCommand, ResizeWavePartCommand, TrackChangePhonemizerCommand,
+    TrackChangeRenderSettingCommand, TrackChangeSingerCommand,
 };
-use openutau_doc::DocManager;
+use openutau_doc::{DocManager, Notification};
+use openutau_render::renderers;
 
 use crate::state::{Point, TracksViewModel};
 
@@ -18,6 +24,124 @@ fn duplicate_part(part: &UPart) -> UPart {
         UPart::Wave(p) => p.id = next_part_id(),
     }
     copy
+}
+
+/// `SelectPhonemizerCommand`: a different phonemizer becomes the track's, the singer's preferred
+/// one and the most recent of up to 8.
+pub fn select_phonemizer(doc: &mut DocManager, track_no: usize, factory: &api::PhonemizerFactory) {
+    let Some(track) = doc.project().tracks.get(track_no) else {
+        return;
+    };
+    if track.phonemizer_id == factory.id {
+        return;
+    }
+    let singer_id = track.singer_ref.as_ref().map(|s| s.id()).filter(|id| !id.is_empty());
+    doc.start_undo_group(Some("command.track.setting"), false);
+    let command = TrackChangePhonemizerCommand::new(doc.project(), track_no, factory);
+    doc.execute(Box::new(command));
+    doc.end_undo_group();
+
+    let mut prefs = preferences::get_mut();
+    if let Some(singer_id) = singer_id {
+        prefs.singer_phonemizers.insert(singer_id, factory.id.clone());
+    }
+    remember_recent(&mut prefs.recent_phonemizers, &factory.id, 8);
+    drop(prefs);
+    preferences::save();
+}
+
+/// `SelectRendererCommand`, run even for the renderer the track has.
+pub fn select_renderer(doc: &mut DocManager, track_no: usize, index: usize) {
+    let Some(singer) = doc.project().tracks.get(track_no).and_then(|t| t.singer_ref.clone()) else {
+        return;
+    };
+    let Some(name) = renderers::supported_renderers(singer.singer_type()).get(index) else {
+        return;
+    };
+    let settings = URenderSettings { renderer: Some(name.to_string()), ..Default::default() };
+    doc.start_undo_group(Some("command.track.setting"), false);
+    let command = TrackChangeRenderSettingCommand::new(doc.project(), track_no, settings);
+    doc.execute(Box::new(command));
+    doc.end_undo_group();
+}
+
+/// `SelectSingerCommand` with `ApplySingerToTrack`: the singer, the phonemizer the singer was
+/// last used with or its default, and the default renderer when the current one cannot render
+/// it. `None` takes the singer off the track. Returns whether the track changed.
+pub fn select_singer(doc: &mut DocManager, track_no: usize, singer: Option<SingerRef>) -> bool {
+    let Some(track) = doc.project().tracks.get(track_no) else {
+        return false;
+    };
+    let unchanged = match (&singer, &track.singer_ref) {
+        (Some(new), Some(old)) => new.id() == old.id() && new.found() == old.found(),
+        (None, None) => true,
+        _ => false,
+    };
+    if unchanged {
+        return false;
+    }
+    let renderer = renderers::renderer_for(track);
+    doc.start_undo_group(Some("command.track.singer"), false);
+    match &singer {
+        Some(selected) => {
+            let command = TrackChangeSingerCommand::new(doc.project(), track_no, Some(selected.clone()));
+            doc.execute(Box::new(command));
+            let preferred = preferences::get().singer_phonemizers.get(&selected.id()).cloned();
+            let changed = !selected.id().is_empty() && preferred.is_some_and(|id| try_change_phonemizer(doc, track_no, &id));
+            if !changed && !selected.default_phonemizer().is_empty() {
+                try_change_phonemizer(doc, track_no, &selected.default_phonemizer());
+            }
+            let renderer_fits = renderer.is_some_and(|r| !r.is_sine() && r.singer_type() == selected.singer_type());
+            if !selected.found() || !renderer_fits {
+                let settings = if selected.found() {
+                    URenderSettings { renderer: renderers::default_renderer(selected.singer_type()), ..Default::default() }
+                } else {
+                    URenderSettings::default()
+                };
+                doc.execute(Box::new(TrackChangeRenderSettingCommand::new(doc.project(), track_no, settings)));
+            }
+        }
+        None => {
+            let command = TrackChangeSingerCommand::new(doc.project(), track_no, Some(MissingSinger::create("")));
+            doc.execute(Box::new(command));
+            doc.execute(Box::new(TrackChangeRenderSettingCommand::new(doc.project(), track_no, URenderSettings::default())));
+        }
+    }
+    doc.notify(Notification::VoiceColorRemapping { track_no: track_no as i32, validate: true });
+    doc.end_undo_group();
+
+    if let Some(selected) = singer.filter(|s| s.found() && !s.id().is_empty()) {
+        remember_recent(&mut preferences::get_mut().recent_singers, &selected.id(), 16);
+    }
+    preferences::save();
+    true
+}
+
+fn try_change_phonemizer(doc: &mut DocManager, track_no: usize, id: &str) -> bool {
+    let Some(factory) = api::find_factory(id) else {
+        return false;
+    };
+    let command = TrackChangePhonemizerCommand::new(doc.project(), track_no, &factory);
+    doc.execute(Box::new(command));
+    true
+}
+
+/// `IsFavourite`'s setter.
+pub fn set_favourite(singer_id: &str, favourite: bool) {
+    let mut prefs = preferences::get_mut();
+    if !favourite {
+        prefs.favorite_singers.retain(|id| id != singer_id);
+    } else if !prefs.favorite_singers.iter().any(|id| id == singer_id) {
+        prefs.favorite_singers.push(singer_id.to_string());
+    }
+    drop(prefs);
+    preferences::save();
+}
+
+fn remember_recent(list: &mut Vec<String>, id: &str, max: usize) {
+    list.retain(|item| item != id);
+    list.insert(0, id.to_string());
+    list.truncate(max);
 }
 
 /// `new UTrack(project) { TrackNo = project.tracks.Count }`.
@@ -169,6 +293,182 @@ pub fn maybe_add_part(doc: &mut DocManager, vm: &TracksViewModel, point: Point) 
     Some(id)
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum MergeOutcome {
+    Merged,
+    /// `dialogs.merge.multitracks`: the selection spans more than one track.
+    SelectionOnSeveralTracks,
+    /// Fewer than two parts, or a wave part among them.
+    Nothing,
+}
+
+/// `MainWindow.MergePart`: the selected voice parts become one part named after `part_id`,
+/// folding them in selection order.
+pub fn merge_selected_parts(doc: &mut DocManager, vm: &mut TracksViewModel, part_id: PartId) -> MergeOutcome {
+    let project = doc.project();
+    let Some(clicked) = project.part(part_id) else {
+        return MergeOutcome::Nothing;
+    };
+    let (name, track_no) = (clicked.name().to_string(), clicked.track_no());
+    let selected: Vec<&UPart> = vm.selected_parts.iter().filter_map(|&id| project.part(id)).collect();
+    if selected.iter().any(|p| p.track_no() != track_no) {
+        return MergeOutcome::SelectionOnSeveralTracks;
+    }
+    if selected.len() <= 1 {
+        return MergeOutcome::Nothing;
+    }
+    let Some(voice_parts) = selected.iter().map(|p| p.as_voice()).collect::<Option<Vec<&UVoicePart>>>() else {
+        return MergeOutcome::Nothing;
+    };
+    let merged = voice_parts[1..]
+        .iter()
+        .fold(voice_parts[0].clone(), |merging, &next_up| merge_two_parts(&merging, next_up, &name, track_no));
+    let selected_ids = vm.selected_parts.clone();
+    doc.start_undo_group(Some("command.part.edit"), false);
+    for &id in selected_ids.iter().rev() {
+        doc.execute(Box::new(RemovePartCommand::new(id)));
+    }
+    doc.execute(Box::new(AddPartCommand::new(UPart::Voice(merged))));
+    doc.end_undo_group();
+    vm.deselect_parts();
+    MergeOutcome::Merged
+}
+
+fn merge_two_parts(merging: &UVoicePart, next_up: &UVoicePart, name: &str, track_no: usize) -> UVoicePart {
+    let (left, right) = if merging.position < next_up.position { (merging, next_up) } else { (next_up, merging) };
+    let delta = right.position - left.position;
+    let mut notes: Vec<_> = left.notes.iter().map(|n| n.duplicate()).collect();
+    notes.extend(right.notes.iter().map(|n| {
+        let mut shifted = n.duplicate();
+        shifted.position += delta;
+        shifted
+    }));
+    let shifted_curves: Vec<_> = right
+        .curves
+        .iter()
+        .map(|c| {
+            let mut shifted = c.clone();
+            shifted.xs.iter_mut().for_each(|x| *x += delta);
+            shifted
+        })
+        .collect();
+    let mut part = UVoicePart {
+        name: name.to_string(),
+        comment: format!("{}{}", merging.comment, next_up.comment),
+        track_no,
+        position: left.position,
+        duration: left.end().max(right.end()) - left.position,
+        notes,
+        curves: openutau_core::ustx::UCurve::merge_curves([left.curves.as_slice(), shifted_curves.as_slice()]),
+        ..UVoicePart::default()
+    };
+    part.sort_notes();
+    part
+}
+
+/// Notes of a voice part that cross `tick`, which `SplitPart` asks about before moving the cut.
+pub fn notes_in_the_way(part: &UVoicePart, tick: i32) -> bool {
+    let relative = tick - part.position;
+    part.notes.iter().any(|n| n.position < relative && n.end() > relative)
+}
+
+/// `MainWindow.SplitPart` at the playhead: the part becomes "-1" before and "-2" from the cut.
+/// With `past_notes`, the cut first moves after every note that crosses it.
+pub fn split_part(doc: &mut DocManager, part_id: PartId, tick: i32, past_notes: bool) {
+    let Some(part) = doc.project().part(part_id).and_then(UPart::as_voice) else {
+        return;
+    };
+    if part.position >= tick || part.end() <= tick {
+        return;
+    }
+    let mut tick = tick;
+    while past_notes && notes_in_the_way(part, tick) {
+        let relative = tick - part.position;
+        let crossing_end = part.notes.iter().filter(|n| n.position < relative && n.end() > relative).map(|n| n.end()).max();
+        tick = part.position + crossing_end.unwrap_or(relative);
+    }
+    let relative = tick - part.position;
+    let side = |after: bool| {
+        let notes = part
+            .notes
+            .iter()
+            .filter(|n| (n.position >= relative) == after)
+            .map(|n| {
+                let mut copy = n.duplicate();
+                if after {
+                    copy.position -= relative;
+                }
+                copy
+            })
+            .collect();
+        let curves = part
+            .curves
+            .iter()
+            .map(|c| {
+                let mut copy = c.clone();
+                let points: Vec<(i32, i32)> = c
+                    .xs
+                    .iter()
+                    .zip(&c.ys)
+                    .filter(|(&x, _)| (x >= relative) == after)
+                    .map(|(&x, &y)| (if after { x - relative } else { x }, y))
+                    .collect();
+                copy.xs = points.iter().map(|p| p.0).collect();
+                copy.ys = points.iter().map(|p| p.1).collect();
+                copy
+            })
+            .collect();
+        (notes, curves)
+    };
+    let (notes_before, curves_before) = side(false);
+    let (notes_after, curves_after) = side(true);
+    let first = UVoicePart {
+        name: format!("{}-1", part.name),
+        comment: part.comment.clone(),
+        track_no: part.track_no,
+        position: part.position,
+        duration: relative,
+        notes: notes_before,
+        curves: curves_before,
+        ..UVoicePart::default()
+    };
+    let second = UVoicePart {
+        name: format!("{}-2", part.name),
+        comment: part.comment.clone(),
+        track_no: part.track_no,
+        position: tick,
+        duration: part.end() - tick,
+        notes: notes_after,
+        curves: curves_after,
+        ..UVoicePart::default()
+    };
+    doc.start_undo_group(None, false);
+    doc.execute(Box::new(RemovePartCommand::new(part_id)));
+    doc.execute(Box::new(AddPartCommand::new(UPart::Voice(first))));
+    doc.execute(Box::new(AddPartCommand::new(UPart::Voice(second))));
+    doc.end_undo_group();
+}
+
+/// `MainWindow.ReplaceAudio`: a new wave part from `path` in the old part's place.
+pub fn replace_audio(doc: &mut DocManager, part_id: PartId, path: &std::path::Path) -> anyhow::Result<()> {
+    let Some(old) = doc.project().part(part_id) else {
+        return Ok(());
+    };
+    let mut part = openutau_core::ustx::UWavePart { track_no: old.track_no(), position: old.position(), ..Default::default() };
+    part.set_file_path(&path.to_string_lossy());
+    let time_axis = doc.project().time_axis.clone();
+    if let Err(e) = crate::wave::load_wave_part(&mut part, &time_axis) {
+        log::error!("Failed to load wave part {}: {e:#}", path.display());
+    }
+    let Some(command) = openutau_doc::commands::ReplacePartCommand::new(doc.project(), part_id, UPart::Wave(part)) else {
+        return Ok(());
+    };
+    doc.start_undo_group(Some("command.import.audio"), false);
+    doc.execute(Box::new(command));
+    doc.end_undo_group();
+    Ok(())
+}
+
 /// The moved parts: the selection, or the part alone when nothing is selected.
 fn edited_parts(vm: &TracksViewModel, part_id: PartId) -> Vec<PartId> {
     if vm.selected_parts.is_empty() {
@@ -305,6 +605,75 @@ pub fn fade_part(doc: &mut DocManager, vm: &TracksViewModel, part_id: PartId, fa
     doc.execute(Box::new(command));
 }
 
+fn track_voice_parts(project: &UProject, track_no: usize) -> impl Iterator<Item = &UVoicePart> {
+    project.parts.iter().filter_map(UPart::as_voice).filter(move |p| p.track_no == track_no)
+}
+
+/// The names of the vocal modes `RemapImportedVocalModesAsync` offers: the expressions of the
+/// track's part curves that look imported, each name once regardless of case.
+pub fn imported_vocal_modes(project: &UProject, track_no: usize) -> Vec<String> {
+    let Some(track) = project.tracks.get(track_no) else {
+        return Vec::new();
+    };
+    let renderer = renderers::renderer_for(track);
+    let supports = |descriptor: &UExpressionDescriptor| renderer.as_ref().is_some_and(|r| r.supports_expression(descriptor));
+    let mut modes: Vec<String> = Vec::new();
+    for curve in track_voice_parts(project, track_no).flat_map(|p| &p.curves) {
+        if !track.is_imported_vocal_mode_curve(curve, supports) {
+            continue;
+        }
+        let Some(name) = track.exp_table.get(&curve.abbr).map(|d| d.name.clone()) else {
+            continue;
+        };
+        if !name.trim().is_empty() && !modes.iter().any(|m| m.to_lowercase() == name.to_lowercase()) {
+            modes.push(name);
+        }
+    }
+    modes
+}
+
+/// The apply step of `RemapImportedVocalModesAsync`. `mappings` pairs the index into `""`
+/// followed by `modes` with the chosen subbank index into `colors`; each mode mapped to a color
+/// is copied onto the curve `cl(k+1)` of subbank `k`, in parts that do not have one yet. Like
+/// the original this edits the project in place, outside the undo history.
+pub fn copy_vocal_modes_to_voice_colors(
+    project: &mut UProject,
+    track_no: usize,
+    modes: &[String],
+    colors: &[String],
+    mappings: &[(usize, usize)],
+) {
+    for &(old_index, selected_index) in mappings.iter().filter(|(old, selected)| *old > 0 && *selected > 0) {
+        let Some(source_name) = modes.get(old_index - 1) else {
+            continue;
+        };
+        let source_abbr = project.expressions.values().find(|d| d.name.to_lowercase() == source_name.to_lowercase()).map(|d| d.abbr.clone());
+        let Some(source_abbr) = source_abbr else {
+            continue;
+        };
+        let target_abbr = format!("cl{:02}", selected_index + 1);
+        if !project.expressions.contains_key(&target_abbr) {
+            let color = colors.get(selected_index).map_or("", String::as_str);
+            project.register_expression(UExpressionDescriptor::curve(&format!("voice color {color}"), &target_abbr, 0.0, 100.0, 0.0));
+        }
+        for part in project.parts.iter_mut().filter_map(UPart::as_voice_mut).filter(|p| p.track_no == track_no) {
+            if part.curves.iter().any(|c| c.abbr == target_abbr) {
+                continue;
+            }
+            let Some(source) = part.curves.iter().find(|c| c.abbr == source_abbr) else {
+                continue;
+            };
+            let ys = source.ys.iter().map(|&y| (if y <= 1 { y * 100 } else { y }).clamp(0, 100)).collect();
+            let copy = UCurve { xs: source.xs.clone(), ys, ..UCurve::new(&target_abbr) };
+            part.curves.push(copy);
+        }
+    }
+    let UProject { tracks, expressions, .. } = project;
+    for track in tracks {
+        track.rebuild_exp_table(expressions);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -335,6 +704,24 @@ mod tests {
         add_track(&mut doc);
 
         assert_eq!(track_names(&doc), ["Track1", "Track5", "Track6"]);
+    }
+
+    #[test]
+    fn a_vocal_mode_mapped_to_a_color_is_copied_onto_its_voice_color_curve_in_percent() {
+        let mut project = ustx::create();
+        project.tracks = vec![UTrack::named("A")];
+        project.register_expression(UExpressionDescriptor::curve("Soft", "soft", 0.0, 1.0, 0.0));
+        let source = UCurve { xs: vec![0, 480], ys: vec![1, 0], ..UCurve::new("soft") };
+        project.parts.push(UPart::Voice(UVoicePart { track_no: 0, curves: vec![source], ..UVoicePart::default() }));
+        let modes = vec!["Soft".to_string()];
+        let colors = vec!["".to_string(), "soft".to_string()];
+
+        copy_vocal_modes_to_voice_colors(&mut project, 0, &modes, &colors, &[(0, 0), (1, 1)]);
+
+        let part = project.parts[0].as_voice().unwrap();
+        let copy = part.curves.iter().find(|c| c.abbr == "cl02").unwrap();
+        assert_eq!((copy.xs.clone(), copy.ys.clone()), (vec![0, 480], vec![100, 0]));
+        assert_eq!(project.expressions["cl02"].name, "voice color soft");
     }
 
     #[test]

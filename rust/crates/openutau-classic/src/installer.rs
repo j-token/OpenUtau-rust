@@ -14,6 +14,43 @@ const INSTALL_TXT: &str = "install.txt";
 
 pub type Progress = dyn Fn(f64, &str) + Send + Sync;
 
+/// The entry time SharpCompress gives an extracted file: the archive keeps local time, which
+/// `File.SetLastWriteTime` converts with the time zone rules of that date.
+#[cfg(windows)]
+fn local_time(time: zip::DateTime) -> Option<std::time::SystemTime> {
+    use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    use windows_sys::Win32::System::Time::{SystemTimeToFileTime, TzSpecificLocalTimeToSystemTime};
+    const UNIX_EPOCH_IN_FILETIME_TICKS: u64 = 116_444_736_000_000_000;
+
+    let local = SYSTEMTIME {
+        wYear: time.year(),
+        wMonth: time.month().into(),
+        wDayOfWeek: 0,
+        wDay: time.day().into(),
+        wHour: time.hour().into(),
+        wMinute: time.minute().into(),
+        wSecond: time.second().into(),
+        wMilliseconds: 0,
+    };
+    let mut utc = local;
+    let mut file_time = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    // SAFETY: the structures outlive the calls, and a null time zone means the current one.
+    let converted = unsafe {
+        TzSpecificLocalTimeToSystemTime(std::ptr::null(), &local, &mut utc) != 0 && SystemTimeToFileTime(&utc, &mut file_time) != 0
+    };
+    if !converted {
+        return None;
+    }
+    let ticks = (u64::from(file_time.dwHighDateTime) << 32) | u64::from(file_time.dwLowDateTime);
+    let since_unix_epoch = ticks.checked_sub(UNIX_EPOCH_IN_FILETIME_TICKS)?;
+    Some(std::time::UNIX_EPOCH + std::time::Duration::from_nanos(since_unix_epoch * 100))
+}
+
+#[cfg(not(windows))]
+fn local_time(_: zip::DateTime) -> Option<std::time::SystemTime> {
+    None
+}
+
 struct Entry {
     index: usize,
     key: String,
@@ -52,8 +89,7 @@ impl<'a> VoicebankInstaller<'a> {
         for (count, entry) in entries.iter().enumerate() {
             let fixed_key = entry.key.replace('\\', "/");
             (self.progress)(100.0 * (count + 1) as f64 / total as f64, &fixed_key);
-            // Prevents zip slip. Rooted names are refused too, since joining them would leave the base path.
-            if entry.key.contains("..") || Path::new(&fixed_key).has_root() {
+            if !is_inside_base(&fixed_key) {
                 continue;
             }
             let file_path = self.base_path.join(&fixed_key);
@@ -62,8 +98,12 @@ impl<'a> VoicebankInstaller<'a> {
                 continue;
             }
             let mut file = archive.by_index(entry.index)?;
+            let modified = file.last_modified().and_then(local_time);
             let mut out = File::create(&file_path)?;
             std::io::copy(&mut file, &mut out)?;
+            if let Some(modified) = modified {
+                out.set_modified(modified)?;
+            }
             drop(out);
             let file_name = text::file_name(&file_path);
             if !has_character_yaml && file_name == CHARACTER_TXT {
@@ -111,7 +151,7 @@ impl<'a> VoicebankInstaller<'a> {
             }
             return;
         }
-        for dir in root_dirs {
+        for dir in root_dirs.into_iter().filter(|dir| is_inside_base(&dir.key.replace('\\', "/"))) {
             let key = &dir.key;
             let has_character_txt = [format!("{key}{CHARACTER_TXT}"), format!("{key}\\{CHARACTER_TXT}"), format!("{key}/{CHARACTER_TXT}")]
                 .iter()
@@ -121,6 +161,13 @@ impl<'a> VoicebankInstaller<'a> {
             }
         }
     }
+}
+
+/// Prevents zip slip: `..`, a root, or a drive prefix would take the joined path out of the base
+/// path. A drive-relative name such as `C:evil.dll` has no root but replaces the base path when
+/// joined, so every part must be a plain name.
+fn is_inside_base(key: &str) -> bool {
+    !key.contains("..") && Path::new(key).components().all(|part| matches!(part, std::path::Component::Normal(_)))
 }
 
 fn entry_file_name(key: &str) -> &str {
@@ -198,6 +245,16 @@ mod tests {
         let config = VoicebankConfig::load(&singers.join("歌手").join(CHARACTER_YAML)).unwrap().unwrap();
         assert_eq!(config.text_file_encoding.as_deref(), Some("shift_jis"));
         assert_eq!(config.singer_type.as_deref(), Some("utau"));
+    }
+
+    #[test]
+    fn names_that_would_leave_the_singers_folder_are_refused() {
+        let refused = ["../evil.dll", "/evil.dll", "C:evil.dll", "C:/evil.dll", "bank/../../evil.dll"];
+
+        let accepted = refused.iter().filter(|key| is_inside_base(key)).count();
+
+        assert_eq!(accepted, 0);
+        assert!(is_inside_base("bank/あ.wav"));
     }
 
     #[test]

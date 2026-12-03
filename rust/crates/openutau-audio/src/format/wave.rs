@@ -112,9 +112,15 @@ fn timespan_ms(seconds: f64) -> f64 {
     (seconds * 1e7) as i64 as f64 / 10000.0
 }
 
+enum Container {
+    Wav,
+    Opus,
+    Symphonia(&'static str),
+}
+
 /// Detects the format from the first bytes and the extension like `Wave.OpenFile`. Extension
 /// checks are case-sensitive, as in C#.
-pub fn open_file(path: &Path) -> Result<WaveFile> {
+fn detect(path: &Path) -> Result<Container> {
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
     let mut head = [0u8; 128];
     {
@@ -131,45 +137,87 @@ pub fn open_file(path: &Path) -> Result<WaveFile> {
     let tag = &head[0..4];
 
     if tag == b"RIFF" {
-        let mut file = File::open(path)?;
-        let header = wav::read_header(&mut file)?;
-        let total_time_ms = timespan_ms(header.data_len as f64 / header.format.average_bytes_per_second as f64);
-        return Ok(WaveFile {
-            path: path.to_path_buf(),
-            format: header.format,
-            total_time_ms,
-            source: Source::Wav { data_offset: header.data_offset, data_len: header.data_len },
-        });
+        return Ok(Container::Wav);
     }
     if ext == "mp3" {
-        return open_with_symphonia(path, "mp3");
+        return Ok(Container::Symphonia("mp3"));
     }
     if tag == b"OggS" {
         let text = String::from_utf8_lossy(&head);
         if text.contains("vorbis") {
-            return open_with_symphonia(path, "ogg");
+            return Ok(Container::Symphonia("ogg"));
         }
         if text.contains("OpusHead") {
+            return Ok(Container::Opus);
+        }
+    }
+    if tag == b"fLaC" {
+        return Ok(Container::Symphonia("flac"));
+    }
+    if ext == "aiff" || ext == "aif" || ext == "aifc" {
+        return Ok(Container::Symphonia("aiff"));
+    }
+    // M4A/AAC: an MP4 container has a "ftyp" box at bytes 4-7.
+    if &head[4..8] == b"ftyp" || ext == "m4a" || ext == "mp4" {
+        return Ok(Container::Symphonia("m4a"));
+    }
+    bail!("Unsupported audio file format.")
+}
+
+pub fn open_file(path: &Path) -> Result<WaveFile> {
+    match detect(path)? {
+        Container::Wav => {
+            let mut file = File::open(path)?;
+            let header = wav::read_header(&mut file)?;
+            let total_time_ms = timespan_ms(header.data_len as f64 / header.format.average_bytes_per_second as f64);
+            Ok(WaveFile {
+                path: path.to_path_buf(),
+                format: header.format,
+                total_time_ms,
+                source: Source::Wav { data_offset: header.data_offset, data_len: header.data_len },
+            })
+        }
+        Container::Opus => {
             let decoded = opus_ogg::decode(std::fs::read(path)?)?;
-            return Ok(WaveFile {
+            Ok(WaveFile {
                 path: path.to_path_buf(),
                 format: WaveFormat::pcm(opus_ogg::OPUS_SAMPLE_RATE, 16, opus_ogg::OPUS_CHANNELS),
                 total_time_ms: timespan_ms(decoded.total_time_ms / 1000.0),
                 source: Source::Decoded(decoded.samples),
-            });
+            })
+        }
+        Container::Symphonia(extension) => open_with_symphonia(path, extension),
+    }
+}
+
+/// What `open_file` reports about a file's size, without its samples.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AudioInfo {
+    pub channels: usize,
+    pub total_time_ms: f64,
+}
+
+/// The channel count and length `open_file` gives, read from headers and packet framing so no
+/// format is decoded.
+pub fn read_info(path: &Path) -> Result<AudioInfo> {
+    match detect(path)? {
+        Container::Wav => {
+            let file = open_file(path)?;
+            Ok(AudioInfo { channels: file.channels(), total_time_ms: file.total_time_ms() })
+        }
+        Container::Opus => {
+            let total_time_ms = opus_ogg::total_time_ms(std::io::BufReader::new(File::open(path)?))?;
+            Ok(AudioInfo { channels: opus_ogg::OPUS_CHANNELS as usize, total_time_ms: timespan_ms(total_time_ms / 1000.0) })
+        }
+        Container::Symphonia(extension) => {
+            let info = symphonia_reader::probe(path, extension)?;
+            let frames = match info.frames {
+                Some(frames) => frames,
+                None => symphonia_reader::count_frames(path, extension)?,
+            };
+            Ok(AudioInfo { channels: info.channels as usize, total_time_ms: timespan_ms(frames as f64 / info.sample_rate as f64) })
         }
     }
-    if tag == b"fLaC" {
-        return open_with_symphonia(path, "flac");
-    }
-    if ext == "aiff" || ext == "aif" || ext == "aifc" {
-        return open_with_symphonia(path, "aiff");
-    }
-    // M4A/AAC: an MP4 container has a "ftyp" box at bytes 4-7.
-    if &head[4..8] == b"ftyp" || ext == "m4a" || ext == "mp4" {
-        return open_with_symphonia(path, "m4a");
-    }
-    bail!("Unsupported audio file format.")
 }
 
 fn open_with_symphonia(path: &Path, extension: &'static str) -> Result<WaveFile> {

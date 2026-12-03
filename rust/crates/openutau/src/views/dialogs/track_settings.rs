@@ -4,15 +4,17 @@
 use std::rc::Rc;
 use std::sync::Arc;
 
-use gpui::{anchored, deferred, div, prelude::*, px, AnyElement, App, Context, SharedString, Window};
+use gpui::{div, prelude::*, px, App, Context, SharedString, Window};
 use openutau_core::util::path_manager::PathManager;
 use openutau_core::util::preferences;
 use openutau_core::ustx::{UProject, UTrack};
 use openutau_render::classic::{Resampler, ToolsManager, Wavtool};
 use openutau_render::renderers::{self, CLASSIC};
 
-use super::widgets::{button, combo_box, combo_drop_down, label, text_line_height, BoundsCell, ClickHandler, Look, CONTROL_HEIGHT, FONT_SIZE};
+use super::drop_down::{self, DropDown};
+use super::widgets::{button, combo_box, label, text_line_height, BoundsCell, ClickHandler, Look, CONTROL_HEIGHT, FONT_SIZE};
 use super::{DialogOptions, Placement};
+use crate::theme::UiFont;
 
 const WIDTH: f32 = 320.0;
 const MARGIN: f32 = 8.0;
@@ -265,7 +267,7 @@ impl TrackSettingsDialog {
             .child(button(format!("set-default-{id}"), look.get("dialogs.tracksettings.setasdefault"), true, look, on_default).flex_1())
     }
 
-    fn render_popup(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn drop_down(&self, window: &Window, cx: &mut Context<Self>) -> Option<DropDown> {
         let combo = self.popup?;
         let bounds = self.probes[combo as usize].get()?;
         let (items, selected) = self.combo_items(combo);
@@ -276,13 +278,15 @@ impl TrackSettingsDialog {
                 cx.notify();
             });
         });
-        let list = combo_drop_down(&items, selected, f32::from(bounds.size.width), &self.look, on_select);
-        Some(deferred(anchored().position(bounds.bottom_left()).child(list)).with_priority(1).into_any_element())
+        let on_dismiss = drop_down::on_dismiss(cx, |this: &mut Self| this.popup = None);
+        Some(drop_down::combo_list(window, bounds, items, selected, drop_down::MAX_HEIGHT, self.look, on_select, on_dismiss))
     }
 }
 
 impl Render for TrackSettingsDialog {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let drop_down = self.drop_down(window, cx);
+        drop_down::sync(window, cx, drop_down);
         let look = self.look;
         let theme = look.theme;
         let mut panel = div().flex().flex_col().m(px(MARGIN));
@@ -309,7 +313,7 @@ impl Render for TrackSettingsDialog {
             .size_full()
             .bg(theme.background)
             .text_color(theme.foreground)
-            .font_family(look.family)
+            .ui_font(look.family)
             .text_size(px(FONT_SIZE))
             .on_mouse_down(
                 gpui::MouseButton::Left,
@@ -320,7 +324,6 @@ impl Render for TrackSettingsDialog {
                 }),
             )
             .child(panel)
-            .children(self.render_popup(cx))
     }
 }
 

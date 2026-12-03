@@ -278,7 +278,7 @@ pub trait Renderer: Send + Sync {
 }
 
 /// What the expression graph needs to know of a renderer.
-pub(crate) struct GraphCapabilities<'a>(pub &'a dyn Renderer);
+pub struct GraphCapabilities<'a>(pub &'a dyn Renderer);
 
 impl openutau_expression_graph::RendererCapabilities for GraphCapabilities<'_> {
     fn supports_render_pitch(&self) -> bool {

@@ -2,8 +2,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use openutau_audio::format::{
-    correct_sample_scale, get_mono_samples, get_samples, get_stereo_samples, open_file, write_mono16_wav, write_wav16, write_wav_float,
-    WaveEncoding,
+    correct_sample_scale, get_mono_samples, get_samples, get_stereo_samples, open_file, read_info, write_mono16_wav, write_wav16, write_wav_float,
+    AudioInfo, WaveEncoding,
 };
 use openutau_audio::sample_provider::VecSampleProvider;
 
@@ -60,6 +60,16 @@ fn pcm16_wav_reads_back_scaled_by_32768() {
 }
 
 #[test]
+fn wav_info_matches_the_opened_file() {
+    let path = temp_path("info.wav");
+    write_wav16(&path, &[0.0; 8820], 44100, 2).unwrap();
+
+    let info = read_info(&path).unwrap();
+
+    assert_eq!(AudioInfo { channels: 2, total_time_ms: 100.0 }, info);
+}
+
+#[test]
 fn stereo_samples_resample_to_44100_and_keep_channels() {
     let path = temp_path("tone22k.wav");
     let samples: Vec<f32> = (0..22050).map(|i| (i as f32 * 0.05).sin() * 0.5).collect();
@@ -105,6 +115,7 @@ fn unknown_files_are_rejected() {
     std::fs::write(&path, b"not audio at all").unwrap();
 
     assert!(open_file(&path).is_err());
+    assert!(read_info(&path).is_err());
 }
 
 #[test]

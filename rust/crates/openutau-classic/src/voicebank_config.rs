@@ -66,6 +66,7 @@ pub struct VoicebankConfig {
     pub default_phonemizer: Option<String>,
     pub symbol_set: Option<SymbolSet>,
     pub subbanks: Option<Vec<Subbank>>,
+    #[serde(deserialize_with = "openutau_core::util::yaml_bool::deserialize_option")]
     pub use_filename_as_alias: Option<bool>,
 }
 
@@ -101,7 +102,8 @@ impl VoicebankConfig {
 
     /// Bytes of a saved character.yaml: UTF-8 with a byte order mark, as the C# `StreamWriter` writes it.
     pub fn save_bytes(&self) -> Result<Vec<u8>> {
-        Ok(crate::text::encode_with_preamble(&self.to_yaml()?, encoding_rs::UTF_8))
+        let yaml = self.to_yaml()?;
+        Ok(crate::text::encode_with_preamble(&openutau_core::util::with_platform_newlines(&yaml), encoding_rs::UTF_8))
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {

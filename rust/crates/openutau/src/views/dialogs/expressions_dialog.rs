@@ -7,19 +7,22 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use gpui::{
-    anchored, canvas, deferred, div, point, prelude::*, px, AnyElement, AnyWindowHandle, App, Bounds, Context, ElementInputHandler,
+    canvas, deferred, div, point, prelude::*, px, AnyElement, AnyWindowHandle, App, Bounds, Context, ElementInputHandler,
     EntityInputHandler, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent, Pixels, Point, Rgba, SharedString,
     UTF16Selection, Window,
 };
 use futures::StreamExt;
 use openutau_core::ustx::{abbr, UExpressionDescriptor, UExpressionType, UProject};
 use openutau_doc::commands::ConfigureExpressionsCommand;
-use openutau_doc::{DocEvent, Notification};
+use openutau_doc::{DocEvent, Notification, UCommand};
 
 use super::message_box::{self, MessageBoxButtons};
 use super::text_box::{TextBox, TextBoxKey};
-use super::widgets::{button, check_box, combo_box, combo_drop_down, label, BoundsCell, ClickHandler, Look, CONTROL_HEIGHT, FONT_SIZE};
+use super::drop_down::{self, DropDown};
+use super::widgets::{button, check_box, combo_box, label, BoundsCell, ClickHandler, Look, CONTROL_HEIGHT, FONT_SIZE};
+use super::graph_editor::{GraphActions, GraphEditor};
 use super::{DialogOptions, Placement};
+use crate::theme::{TrackColor, UiFont};
 use crate::views::menus::{popup_layout, render_popup, MenuEntry, MenuItem, PopupKind, PopupStyle};
 
 const WIDTH: f32 = 1000.0;
@@ -338,11 +341,14 @@ pub struct TrackExpressions {
 }
 
 /// `OnNext`'s news: the expressions after a `ConfigureExpressionsCommand` (done or undone)
-/// or a project load.
+/// or a project load, and what the graph editor shows after those, graph edits and track
+/// changes.
 struct DocNews {
     project_loaded: bool,
+    expressions_changed: bool,
     project: Vec<UExpressionDescriptor>,
     tracks: Vec<(String, Vec<UExpressionDescriptor>)>,
+    graph_project: UProject,
 }
 
 /// The window's subscription to the document: the main window subscribes `listener` and
@@ -365,22 +371,40 @@ pub fn doc_feed() -> (DocFeed, impl FnMut(&DocEvent, &UProject) + 'static) {
     let applying = Rc::new(std::cell::Cell::new(false));
     let listener_applying = applying.clone();
     let listener = move |event: &DocEvent, project: &UProject| {
-        let project_loaded = match event {
-            DocEvent::Command { command, .. } if command.is::<ConfigureExpressionsCommand>() => false,
-            DocEvent::Notification(Notification::LoadProject) => true,
+        let (project_loaded, expressions_changed) = match event {
+            DocEvent::Command { command, .. } if command.is::<ConfigureExpressionsCommand>() => (false, true),
+            DocEvent::Notification(Notification::LoadProject) => (true, true),
+            DocEvent::Command { command, .. } if changes_graph_view(*command) => (false, false),
             _ => return,
         };
-        if listener_applying.get() {
-            return;
-        }
         let news = DocNews {
             project_loaded,
+            expressions_changed: expressions_changed && !listener_applying.get(),
             project: project.expressions.values().cloned().collect(),
             tracks: project.tracks.iter().map(|t| (t.track_name.clone(), t.track_expressions.clone())).collect(),
+            graph_project: super::graph_editor::snapshot(project),
         };
         let _ = sender.unbounded_send(news);
     };
     (DocFeed { news, applying, unsubscribe: None }, listener)
+}
+
+/// `SetExpressionGraphsCommand` and the original's `TrackCommand`s: the graphs, or the tracks
+/// that say which graph is used, changed.
+fn changes_graph_view(command: &dyn UCommand) -> bool {
+    use openutau_doc::commands::{
+        AddTrackCommand, MoveTrackCommand, RemoveTrackCommand, SetTrackNoCommand, TrackChangePhonemizerCommand,
+        TrackChangeRenderSettingCommand, TrackChangeSingerCommand, TrackTextCommand,
+    };
+    command.is::<openutau_expression_graph::SetExpressionGraphsCommand>()
+        || command.is::<AddTrackCommand>()
+        || command.is::<RemoveTrackCommand>()
+        || command.is::<MoveTrackCommand>()
+        || command.is::<SetTrackNoCommand>()
+        || command.is::<TrackTextCommand>()
+        || command.is::<TrackChangeSingerCommand>()
+        || command.is::<TrackChangePhonemizerCommand>()
+        || command.is::<TrackChangeRenderSettingCommand>()
 }
 
 enum Popup {
@@ -406,6 +430,7 @@ pub struct ExpressionsDialog {
     actions: ExpressionsActions,
     applying: Rc<std::cell::Cell<bool>>,
     selected_background: Rgba,
+    pub(crate) graphs: GraphEditor,
 }
 
 thread_local! {
@@ -430,10 +455,12 @@ pub fn open(
     look: Look,
     project: Vec<UExpressionDescriptor>,
     track: Option<TrackExpressions>,
-    selected_background: Rgba,
+    track_color: TrackColor,
     actions: ExpressionsActions,
+    graphs: (GraphActions, UProject),
     feed: DocFeed,
 ) {
+    let selected_background = track_color.accent_light_semi();
     let track_no = track.as_ref().map(|t| t.track_no);
     if let Some((handle, _)) = OPEN.with(|open| open.borrow().clone()) {
         let _ = handle.update(cx, |_, window, _| super::close(window));
@@ -480,6 +507,7 @@ pub fn open(
             actions,
             applying,
             selected_background,
+            graphs: GraphEditor::new(look, track_color, graphs.0, graphs.1),
         };
         dialog.set_expressions_list();
         dialog
@@ -681,6 +709,11 @@ impl ExpressionsDialog {
             super::close(window);
             return;
         }
+        self.graphs.show_project(news.graph_project);
+        cx.notify();
+        if !news.expressions_changed {
+            return;
+        }
         self.project = news.project.iter().map(ExpressionBuilder::from_descriptor).collect();
         if let Some((track_no, name)) = &mut self.track {
             if let Some((track_name, descriptors)) = news.tracks.get(*track_no) {
@@ -776,6 +809,12 @@ impl ExpressionsDialog {
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.page == Page::Graphs {
+            if self.graphs.on_key_down(event, cx) {
+                cx.stop_propagation();
+            }
+            return;
+        }
         let Some(field) = self.input else {
             return;
         };
@@ -796,34 +835,52 @@ impl ExpressionsDialog {
     }
 }
 
+impl ExpressionsDialog {
+    /// The box typed into: one of the form's, or the graph editor's.
+    fn typed_box(&mut self) -> Option<&mut TextBox> {
+        if self.page == Page::Graphs {
+            return self.graphs.active_box();
+        }
+        let field = self.input?;
+        Some(&mut self.boxes[field.index()])
+    }
+
+    fn after_typing(&mut self) {
+        if let (Some(field), true) = (self.input, self.page != Page::Graphs) {
+            self.on_text_edited(field);
+        }
+    }
+}
+
 impl EntityInputHandler for ExpressionsDialog {
     fn text_for_range(&mut self, range: Range<usize>, adjusted: &mut Option<Range<usize>>, _: &mut Window, _: &mut Context<Self>) -> Option<String> {
-        let field = self.input?;
-        Some(self.boxes[field.index()].text_for_range_utf16(range, adjusted))
+        Some(self.typed_box()?.text_for_range_utf16(range, adjusted))
     }
 
     fn selected_text_range(&mut self, _: bool, _: &mut Window, _: &mut Context<Self>) -> Option<UTF16Selection> {
-        let field = self.input?;
-        Some(self.boxes[field.index()].selection_utf16())
+        Some(self.typed_box()?.selection_utf16())
     }
 
     fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
+        if self.page == Page::Graphs {
+            return None;
+        }
         self.boxes[self.input?.index()].marked_range_utf16()
     }
 
     fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(field) = self.input {
-            self.boxes[field.index()].unmark_text();
+        if let Some(text_box) = self.typed_box() {
+            text_box.unmark_text();
         }
         cx.notify();
     }
 
     fn replace_text_in_range(&mut self, range: Option<Range<usize>>, text: &str, _: &mut Window, cx: &mut Context<Self>) {
-        let Some(field) = self.input else {
+        let Some(text_box) = self.typed_box() else {
             return;
         };
-        self.boxes[field.index()].replace_text_in_range(range, text);
-        self.on_text_edited(field);
+        text_box.replace_text_in_range(range, text);
+        self.after_typing();
         cx.notify();
     }
 
@@ -835,18 +892,17 @@ impl EntityInputHandler for ExpressionsDialog {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(field) = self.input else {
+        let Some(text_box) = self.typed_box() else {
             return;
         };
-        self.boxes[field.index()].replace_and_mark_text_in_range(range, text, selected);
-        self.on_text_edited(field);
+        text_box.replace_and_mark_text_in_range(range, text, selected);
+        self.after_typing();
         cx.notify();
     }
 
     fn bounds_for_range(&mut self, range: Range<usize>, element: Bounds<Pixels>, window: &mut Window, _: &mut Context<Self>) -> Option<Bounds<Pixels>> {
-        let field = self.input?;
         let look = self.look;
-        Some(self.boxes[field.index()].bounds_for_range_utf16(range, element, window, &look))
+        Some(self.typed_box()?.bounds_for_range_utf16(range, element, window, &look))
     }
 
     fn character_index_for_point(&mut self, _: Point<Pixels>, _: &mut Window, _: &mut Context<Self>) -> Option<usize> {
@@ -1039,19 +1095,27 @@ impl ExpressionsDialog {
         div().flex_none().h(px(BUTTON_ROW_HEIGHT)).flex().justify_between().child(add_remove).child(right)
     }
 
+    fn drop_down(&self, window: &Window, cx: &mut Context<Self>) -> Option<DropDown> {
+        if self.page == Page::Graphs {
+            return self.graphs.drop_down(window, cx);
+        }
+        if !matches!(self.popup, Some(Popup::Type)) {
+            return None;
+        }
+        let bounds = self.type_probe.get()?;
+        let items: Vec<SharedString> = TYPE_KEYS.iter().map(|key| SharedString::from(self.look.get(key))).collect();
+        let selected = self.expression().map(|b| b.kind);
+        let entity = cx.entity().downgrade();
+        let on_select: Rc<dyn Fn(usize, &mut Window, &mut App)> = Rc::new(move |index, _, cx| {
+            let _ = entity.update(cx, |this, cx| this.set_kind(index, cx));
+        });
+        let on_dismiss = drop_down::on_dismiss(cx, |this: &mut Self| this.popup = None);
+        Some(drop_down::combo_list(window, bounds, items, selected, drop_down::MAX_HEIGHT, self.look, on_select, on_dismiss))
+    }
+
     fn render_popup(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         match self.popup.as_ref()? {
-            Popup::Type => {
-                let bounds = self.type_probe.get()?;
-                let items: Vec<SharedString> = TYPE_KEYS.iter().map(|key| SharedString::from(self.look.get(key))).collect();
-                let selected = self.expression().map(|b| b.kind);
-                let entity = cx.entity().downgrade();
-                let on_select: Rc<dyn Fn(usize, &mut Window, &mut App)> = Rc::new(move |index, _, cx| {
-                    let _ = entity.update(cx, |this, cx| this.set_kind(index, cx));
-                });
-                let list = combo_drop_down(&items, selected, f32::from(bounds.size.width), &self.look, on_select);
-                Some(deferred(anchored().position(bounds.bottom_left()).child(list)).with_priority(1).into_any_element())
-            }
+            Popup::Type => None,
             Popup::AddMenu { highlighted } => {
                 let bounds = self.add_probe.get()?;
                 let items = self.add_menu_items();
@@ -1099,9 +1163,12 @@ impl Render for ExpressionsDialog {
         let look = self.look;
         let theme = look.theme;
         window.set_window_title(&self.window_title());
+        let drop_down = self.drop_down(window, cx);
+        drop_down::sync(window, cx, drop_down);
         let tabs = self.render_tabs(cx);
+        let focus = self.focus.clone();
         let content = if self.page == Page::Graphs {
-            div().flex_1().min_h_0().into_any_element()
+            div().relative().flex_1().min_h_0().child(self.graphs.render(&focus, window, cx)).into_any_element()
         } else {
             let row = div()
                 .relative()
@@ -1121,6 +1188,7 @@ impl Render for ExpressionsDialog {
             div().flex_1().min_h_0().flex().flex_col().child(row).child(self.render_buttons(cx)).into_any_element()
         };
         let popup = self.render_popup(window, cx);
+        let graph_popups = if self.page == Page::Graphs { self.graphs.render_popups(window, cx) } else { Vec::new() };
         div()
             .id("expressions-dialog")
             .track_focus(&self.focus)
@@ -1137,13 +1205,14 @@ impl Render for ExpressionsDialog {
             .size_full()
             .bg(theme.background)
             .text_color(theme.foreground)
-            .font_family(look.family)
+            .ui_font(look.family)
             .text_size(px(FONT_SIZE))
             .flex()
             .flex_col()
             .child(tabs)
             .child(content)
             .children(popup)
+            .children(graph_popups)
     }
 }
 

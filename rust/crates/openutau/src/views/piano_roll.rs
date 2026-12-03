@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use openutau_render::RenderPhrase;
 
 use gpui::{
-    canvas, div, point, prelude::*, px, Context, Entity, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent,
+    canvas, div, point, prelude::*, px, Context, CursorStyle, Entity, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, ScrollDelta, ScrollWheelEvent, WeakEntity, Window,
 };
 use openutau_core::ustx::{
@@ -22,11 +22,14 @@ use openutau_doc::commands::{
     VibratoField, VibratoFieldCommand,
 };
 use openutau_doc::UCommand;
+use openutau_classic::plugin::{self, Plugin, PluginRunner};
+use openutau_core::util::path_manager::PathManager;
+use openutau_formats::ust::UstPluginCodec;
 
 use crate::document::{has_range_selection, TrackMixCommand};
 use crate::i18n::Strings;
 use crate::state::{clamp, Point};
-use crate::theme::{font_size, line_height, Theme};
+use crate::theme::{font_size, line_height, Theme, UiFont};
 use crate::views::chrome::{self, ScrollGeometry, ScrollPart, ScrollRange};
 use crate::views::main_window::MainWindow;
 use crate::views::menus;
@@ -34,8 +37,9 @@ use crate::views::lyric_box::{self, LyricBox, LyricKey, LyricTarget};
 use crate::views::note_edit::{self, NoteEdit};
 use crate::views::note_selection::NoteSelection;
 use crate::views::notes_menu::{self, ContextItem, MenuAction};
-use crate::views::{curve_edit, exp_edit, phoneme_edit, phonemes, pitch, pitch_draw, playback_note, portrait, split, vibrato, waveform};
-use crate::views::{expressions, note_properties};
+use crate::views::search_bar::{self, SearchBar, SearchKey};
+use crate::views::{curve_edit, exp_edit, note_hover, phoneme_edit, phonemes, pitch, pitch_draw, playback_note, portrait, split, vibrato, waveform};
+use crate::views::{expressions, note_properties, render_edits};
 use crate::views::paint::{self, DrawList, DrawOp, Layer, Rect, TickGrid};
 use crate::views::piano_roll_toolbar::{self, ToolbarButton, ToolbarItem, ToolbarState};
 
@@ -405,6 +409,16 @@ impl NotesViewModel {
     }
 }
 
+/// The timeline press that holds the pointer: the left button moves the play position, the right
+/// one selects a range once it moves [`RANGE_SELECT_THRESHOLD`] pixels.
+#[derive(Clone, Copy)]
+enum TimelineDrag {
+    Seek,
+    Range { start_x: f32 },
+}
+
+const RANGE_SELECT_THRESHOLD: f32 = 5.0;
+
 pub struct PianoRoll {
     main: WeakEntity<MainWindow>,
     pub vm: NotesViewModel,
@@ -416,6 +430,10 @@ pub struct PianoRoll {
     selection: Vec<NoteId>,
     panel_note: RefCell<Option<UNote>>,
     lyric_box: Option<LyricBox>,
+    search_bar: Option<SearchBar>,
+    /// `SearchBar.noteMode`: the mode the next search bar opens in.
+    search_note_mode: bool,
+    timeline_drag: Option<TimelineDrag>,
     /// `NoteEditState.ctrlHeld` and `altHeld`, from the last pointer event.
     ctrl_held: bool,
     alt_held: bool,
@@ -434,6 +452,12 @@ pub struct PianoRoll {
     highlight_last_frame: Instant,
     highlight_timer: Option<gpui::Task<()>>,
     highlight_timer_running: bool,
+    hover_glow: note_hover::HoverGlow,
+    /// `NotesViewModel.SelectableNote`: the note the pointer would pick, which glows.
+    selectable_note: Option<NoteId>,
+    hover_last_frame: Instant,
+    hover_timer: Option<gpui::Task<()>>,
+    hover_timer_running: bool,
     /// The pointer in window coordinates, where the value tip follows it.
     value_tip_pointer: (f32, f32),
     /// `NoteSelectionViewModel.IsReversed`: the selection's head is its first note.
@@ -447,6 +471,55 @@ pub struct PianoRoll {
     keyboard_split: Option<split::SplitState>,
     /// `splitKeyHeld`: S auto-repeats while held, and only the first press splits.
     split_key_held: bool,
+    /// `Cursor` of the piano roll, the arrow while `None`.
+    cursor: Option<CursorStyle>,
+    /// The expression selector whose `ComboBox` drop-down is open, and the item under the pointer.
+    exp_dropdown: Option<(usize, Option<usize>)>,
+    /// `DocManager.Plugins`: the legacy plugins under the plugins folder.
+    legacy_plugins: Vec<Plugin>,
+    /// Where the pointer last moved over the menu bar.
+    menu_bar_pointer: Option<gpui::Point<gpui::Pixels>>,
+    /// `KeyboardPlayState`: the tone of the piano key held down.
+    keyboard_tone: Option<i32>,
+    /// `activeTone` of `NoteDrawEditState` and `NoteMoveEditState` while `PlayTone` sounds it.
+    edit_tone: Option<i32>,
+    /// The input method's composition for the text boxes.
+    ime_marked: Option<String>,
+    panel_view: note_properties::PanelView,
+    /// The note properties' text box with the keyboard focus.
+    panel_edit: Option<note_properties::PanelEdit>,
+    /// The note properties' own choices, kept until the selection they were made for changes.
+    panel_choices: RefCell<(Vec<NoteId>, note_properties::PanelChoices)>,
+    /// The note properties' combo box whose drop-down is open.
+    panel_dropdown: Option<note_properties::ComboDropDown>,
+    /// The toolbar button under the pointer and its `ToolTip`.
+    toolbar_tip: Option<(ToolbarButton, ToolTipState)>,
+    toolbar_tip_timer: Option<gpui::Task<()>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ToolTipState {
+    /// Until `ShowDelay` has passed.
+    Waiting,
+    /// Open where the pointer was then.
+    Shown(f32, f32),
+    /// Closed by a press, until the pointer leaves the button.
+    Dismissed,
+}
+
+/// Avalonia's `ToolTip.ShowDelay`.
+const TOOLTIP_SHOW_DELAY: Duration = Duration::from_millis(400);
+
+/// `ViewConstants`' cursors. `cursorSizeAll` has no Windows cursor in GPUI, so moving notes
+/// keeps the arrow.
+mod cursors {
+    use gpui::CursorStyle;
+    pub const CROSS: CursorStyle = CursorStyle::Crosshair;
+    pub const HAND: CursorStyle = CursorStyle::PointingHand;
+    pub const NO: CursorStyle = CursorStyle::OperationNotAllowed;
+    pub const SIZE_ALL: CursorStyle = CursorStyle::Arrow;
+    pub const SIZE_NS: CursorStyle = CursorStyle::ResizeUpDown;
+    pub const SIZE_WE: CursorStyle = CursorStyle::ResizeLeftRight;
 }
 
 struct MenuPopup {
@@ -497,6 +570,18 @@ enum Drag {
 }
 
 impl Drag {
+    /// The cursor the press that begins this edit sets; `None` keeps the hover cursor.
+    fn press_cursor(&self) -> Option<CursorStyle> {
+        match self {
+            Drag::Pan { .. } => Some(cursors::HAND),
+            Drag::Erase { .. } | Drag::PhonemeReset => Some(cursors::NO),
+            Drag::Resize(_) => Some(cursors::SIZE_WE),
+            Drag::Move(_) => Some(cursors::SIZE_ALL),
+            Drag::Select { .. } => Some(cursors::CROSS),
+            _ => None,
+        }
+    }
+
     fn holds_undo_group(&self) -> bool {
         matches!(
             self,
@@ -537,6 +622,20 @@ impl PianoRoll {
         .detach();
         let focus = cx.focus_handle();
         window.focus(&focus);
+        // `AddHandler(LostFocusEvent, ReleaseSplitKey)`: an undo group never stays open after S
+        // can no longer be released here.
+        cx.on_focus_out(&focus, window, |this, _, _, cx| this.release_split_key(cx)).detach();
+        // `WindowDeactivated`: `LyricBox.EndEdit()` without committing.
+        cx.observe_window_activation(window, |this, window, cx| {
+            if !window.is_window_active() {
+                this.release_split_key(cx);
+                if this.lyric_box.take().is_some() {
+                    this.ime_marked = None;
+                    cx.notify();
+                }
+            }
+        })
+        .detach();
         let (play_pos_tick, play_pos_changes_seen) = {
             let main = main.read(cx);
             (main.doc().play_pos_tick, main.play_pos_changes().0)
@@ -551,6 +650,9 @@ impl PianoRoll {
             selection: vec![],
             panel_note: RefCell::new(None),
             lyric_box: None,
+            search_bar: None,
+            search_note_mode: true,
+            timeline_drag: None,
             ctrl_held: false,
             alt_held: false,
             popups: Vec::new(),
@@ -564,6 +666,11 @@ impl PianoRoll {
             highlight_last_frame: Instant::now(),
             highlight_timer: None,
             highlight_timer_running: false,
+            hover_glow: note_hover::HoverGlow::default(),
+            selectable_note: None,
+            hover_last_frame: Instant::now(),
+            hover_timer: None,
+            hover_timer_running: false,
             value_tip_pointer: (0.0, 0.0),
             selection_reversed: false,
             mouseover_phoneme: None,
@@ -571,7 +678,354 @@ impl PianoRoll {
             bar_menu: None,
             keyboard_split: None,
             split_key_held: false,
+            cursor: None,
+            exp_dropdown: None,
+            legacy_plugins: plugin::load_all(&PathManager::inst().plugins_path()),
+            menu_bar_pointer: None,
+            keyboard_tone: None,
+            edit_tone: None,
+            ime_marked: None,
+            panel_view: note_properties::PanelView::default(),
+            panel_edit: None,
+            panel_choices: RefCell::new((Vec::new(), note_properties::PanelChoices::new(&note_presets::current()))),
+            panel_dropdown: None,
+            toolbar_tip: None,
+            toolbar_tip_timer: None,
         }
+    }
+
+    fn takes_text_input(&self) -> bool {
+        self.lyric_box.is_some() || self.search_bar.as_ref().is_some_and(|bar| bar.focused) || self.panel_edit.is_some()
+    }
+
+    /// Text from the input handler, typed into the lyric box or the focused search box.
+    fn type_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        let Some(main) = self.main.upgrade() else {
+            return;
+        };
+        let project = main.read(cx).doc().project();
+        let Some(part) = self.vm.part(project) else {
+            return;
+        };
+        if let Some(lyric_box) = self.lyric_box.as_mut() {
+            lyric_box.key(project, part, "", false, Some(text));
+        } else if let Some(bar) = self.search_bar.as_mut().filter(|bar| bar.focused) {
+            bar.key(part, "", false, Some(text));
+        } else if let Some(edit) = self.panel_edit.as_mut() {
+            edit.text.replace_text_in_range(None, text);
+        }
+        cx.notify();
+    }
+
+    /// `KeyboardPlayState.Begin` and `Update`: the key under the pointer sounds, and moving to
+    /// another key ends the last one's tone.
+    fn play_keyboard_tone(&mut self, main: &Entity<MainWindow>, keyboard: Rect, y: f32, cx: &mut Context<Self>) {
+        let tone = note_edit::point_to_tone(&self.vm, (y - keyboard.y) as f64);
+        if self.keyboard_tone == Some(tone) {
+            return;
+        }
+        let playback = main.read(cx).playback();
+        if let Some(active) = self.keyboard_tone {
+            playback.end_tone(music_math::tone_to_freq(active as f64));
+        }
+        playback.play_tone(music_math::tone_to_freq(tone as f64));
+        self.keyboard_tone = Some(tone);
+    }
+
+    /// `KeyboardPlayState.End`.
+    fn end_keyboard_tone(&mut self, main: &Entity<MainWindow>, cx: &mut Context<Self>) {
+        if let Some(active) = self.keyboard_tone.take() {
+            main.read(cx).playback().end_tone(music_math::tone_to_freq(active as f64));
+        }
+    }
+
+    /// The `Begin` of `NoteDrawEditState` and `NoteMoveEditState` with `PlayTone` on: the
+    /// project stops playing and the note's tone sounds.
+    fn start_edit_tone(&mut self, main: &Entity<MainWindow>, tone: i32, cx: &mut Context<Self>) {
+        if !preferences::get().play_tone {
+            return;
+        }
+        let playback = main.read(cx).playback();
+        if playback.is_playing() {
+            playback.stop_playback();
+        }
+        playback.play_tone(music_math::tone_to_freq(tone as f64));
+        self.edit_tone = Some(tone);
+    }
+
+    /// Their `Update`: the tone follows the row under the pointer.
+    fn follow_edit_tone(&mut self, main: &Entity<MainWindow>, tone: i32, cx: &mut Context<Self>) {
+        let Some(active) = self.edit_tone.filter(|&active| active != tone) else {
+            return;
+        };
+        let playback = main.read(cx).playback();
+        playback.end_tone(music_math::tone_to_freq(active as f64));
+        playback.play_tone(music_math::tone_to_freq(tone as f64));
+        self.edit_tone = Some(tone);
+    }
+
+    /// Their `End`.
+    fn end_edit_tone(&mut self, main: &Entity<MainWindow>, cx: &mut Context<Self>) {
+        if let Some(active) = self.edit_tone.take() {
+            main.read(cx).playback().end_tone(music_math::tone_to_freq(active as f64));
+        }
+    }
+
+    /// `noteBatchEditCommand` for the edits that read the part's render phrases. The asynchronous
+    /// ones run the renderer off the UI thread under `MessageBox.ShowProcessing`, then edit the
+    /// part as one undo group.
+    fn run_render_batch(&mut self, main: &Entity<MainWindow>, kind: notes_menu::RenderBatch, window: &mut Window, cx: &mut Context<Self>) {
+        use notes_menu::RenderBatch;
+        use crate::views::dialogs::message_box;
+
+        let main_window = main.read(cx);
+        let project = main_window.doc().project();
+        let Some(part) = self.vm.part(project) else {
+            return;
+        };
+        let part_id = part.id;
+        let selected: Vec<NoteId> = self.selected_notes(part).iter().map(|n| n.id).collect();
+        let all_phrases = self.final_pitch_phrases(project, main_window, part);
+        if kind == RenderBatch::BakePitch {
+            main.update(cx, |main, _| main.edit_doc(|doc| render_edits::bake_pitch(doc, part_id, &selected, &all_phrases)));
+            return;
+        }
+        let look = main_window.look();
+        let renderer = project.tracks.get(part.track_no).and_then(openutau_render::renderers::renderer_for);
+        let (supported, name_key) = match kind {
+            RenderBatch::LoadRenderedPitch => (renderer.is_some_and(|r| r.supports_render_pitch()), "pianoroll.menu.notes.loadrenderedpitch"),
+            _ => (renderer.is_some_and(|r| r.supports_real_curve()), "pianoroll.menu.notes.refreshrealcurves"),
+        };
+        if !supported {
+            let (error, message) = match kind {
+                RenderBatch::LoadRenderedPitch => {
+                    (anyhow::anyhow!("Current renderer doesn't support generating pitch curve"), look.get("errors.editing.autopitch.unsupported"))
+                }
+                _ => (anyhow::anyhow!("Not supported"), ""),
+            };
+            message_box::show_error(window, cx, look, &error, message);
+            return;
+        }
+        let pitch_load = render_edits::PitchLoad::of(project, part);
+        let phrases = match kind {
+            RenderBatch::LoadRenderedPitch => render_edits::phrases_of_notes(part, &selected, &all_phrases),
+            _ => all_phrases,
+        };
+
+        let name = look.get(name_key);
+        let cancellation = openutau_render::CancellationToken::new();
+        let on_closed: Box<dyn FnOnce(&mut gpui::App)> = Box::new({
+            let cancellation = cancellation.clone();
+            move |_| cancellation.cancel()
+        });
+        let processing = message_box::show_modal(window, cx, look, &format!("{name} - ? / ?"), look.get("pianoroll.menu.batch.running"), on_closed);
+        let progress = Arc::new(parking_lot::Mutex::new(None::<(usize, usize)>));
+        let task = cx.background_spawn({
+            let progress = progress.clone();
+            async move {
+                let _hold = openutau_core::util::pre_render_hold::hold_pre_render();
+                let report = |current, total| *progress.lock() = Some((current, total));
+                match kind {
+                    RenderBatch::LoadRenderedPitch => render_edits::RenderLoaded::Pitch(pitch_load.run(&phrases, &cancellation, &report)),
+                    _ => render_edits::RenderLoaded::RealCurves(render_edits::load_real_curves(
+                        pitch_load.part_position,
+                        &phrases,
+                        &cancellation,
+                        &report,
+                    )),
+                }
+            }
+        });
+        let main = main.downgrade();
+        cx.spawn_in(window, async move |_, cx| {
+            let mut task = task;
+            let loaded = loop {
+                let tick = cx.background_executor().timer(Duration::from_millis(100));
+                match futures::future::select(&mut task, tick).await {
+                    futures::future::Either::Left((loaded, _)) => break loaded,
+                    futures::future::Either::Right(_) => {
+                        if let (Some(handle), Some((current, total))) = (processing, progress.lock().take()) {
+                            let _ = cx.update(|_, app| message_box::set_text(&handle, &format!("{name}: {current} / {total}"), app));
+                        }
+                    }
+                }
+            };
+            let _ = cx.update(|_, app| {
+                if let Some(handle) = processing {
+                    message_box::close(&handle, app);
+                }
+                let Some(main) = main.upgrade() else {
+                    return;
+                };
+                main.update(app, |main, cx| {
+                    main.edit_doc(|doc| {
+                        let Some(part) = doc.project().part(part_id).and_then(UPart::as_voice) else {
+                            return;
+                        };
+                        let commands = loaded.commands(doc.project(), part);
+                        if commands.is_empty() {
+                            return;
+                        }
+                        doc.start_undo_group(Some(render_edits::BATCH_NOTE), true);
+                        for command in commands {
+                            doc.execute(command);
+                        }
+                        doc.end_undo_group();
+                    });
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
+    }
+
+    /// `AddBreathNote`: asks for the breath lyric, "br" at first, for the selected notes.
+    fn add_breath_note(&mut self, main: &Entity<MainWindow>, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::views::dialogs::{message_box, type_in};
+
+        let main_window = main.read(cx);
+        let look = main_window.look();
+        let Some(part) = self.vm.part(main_window.doc().project()) else {
+            return;
+        };
+        let part_id = part.id;
+        let selected: Vec<NoteId> = self.selected_notes(part).iter().map(|n| n.id).collect();
+        if selected.is_empty() {
+            let (text, title) = (look.get("lyrics.selectnotes"), look.get("lyrics.caption"));
+            message_box::show(window, cx, look, text, title, message_box::MessageBoxButtons::Ok, None, Box::new(|_, _| {}));
+            return;
+        }
+        let main = main.downgrade();
+        let options = type_in::TypeInOptions { title: look.get("pianoroll.menu.notes.addbreath"), text: "br", prompt: None, height: None };
+        type_in::open(
+            window,
+            cx,
+            look,
+            options,
+            Box::new(move |value, _, cx| {
+                if value.trim().is_empty() {
+                    return;
+                }
+                let edit = openutau_doc::editing::AddBreathNote::new(&value);
+                if let Some(main) = main.upgrade() {
+                    main.update(cx, |main, cx| {
+                        main.edit_doc(|doc| openutau_doc::editing::BatchEdit::run(&edit, doc, part_id, &selected));
+                        cx.notify();
+                    });
+                }
+            }),
+        );
+    }
+
+    /// `CommonnotePaste`: the clipboard's commonnote notes, the first at the play position, then
+    /// the part grown to hold them. Text that is not JSON fails as the original's macro does.
+    fn commonnote_paste(&mut self, main: &Entity<MainWindow>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()).filter(|text| !text.is_empty()) else {
+            return;
+        };
+        let main_window = main.read(cx);
+        let project = main_window.doc().project();
+        let Some(part) = self.vm.part(project) else {
+            return;
+        };
+        let mut notes = match openutau_formats::commonnote::loads(&text, project) {
+            Ok(Some(notes)) if !notes.is_empty() => notes,
+            Ok(_) => return,
+            Err(error) => {
+                let look = main_window.look();
+                let message = look.get("errors.failed.runeditingmacro");
+                crate::views::dialogs::message_box::show_error(window, cx, look, &error, message);
+                return;
+            }
+        };
+        let left = main_window.doc().play_pos_tick;
+        if left < part.position {
+            return;
+        }
+        let min_position = notes.iter().map(|note| note.position).min().unwrap_or(0);
+        let offset = left - min_position - part.position;
+        for note in &mut notes {
+            note.position += offset;
+        }
+        let part_id = part.id;
+        let add = AddNoteCommand::new(project, part_id, notes);
+        main.update(cx, |main, cx| {
+            main.start_undo_group("command.batch.note");
+            main.execute(Box::new(add));
+            let project = main.doc().project();
+            let shortfall = project.part(part_id).and_then(UPart::as_voice).map(|part| part.min_dur_tick(&project.time_axis) - part.duration);
+            if let Some(delta) = shortfall.filter(|&delta| delta > 0) {
+                main.execute(Box::new(openutau_doc::commands::ResizeVoicePartCommand::new(part_id, delta, false)));
+            }
+            main.end_undo_group();
+            cx.notify();
+        });
+    }
+
+    fn legacy_plugin_names(&self) -> Vec<String> {
+        self.legacy_plugins.iter().map(|plugin| plugin.name.clone()).collect()
+    }
+
+    /// `legacyPluginCommand`: runs the plugin on the selection, or on the whole part when none
+    /// is selected, off the UI thread, then replaces the notes as one undo group.
+    fn run_legacy_plugin(&mut self, main: &Entity<MainWindow>, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(plugin) = self.legacy_plugins.get(index).cloned() else {
+            return;
+        };
+        let project = main.read(cx).doc().project();
+        let Some(part) = self.vm.part(project).filter(|part| !part.notes.is_empty()) else {
+            return;
+        };
+        let selected = self.selected_notes(part);
+        let (first, last) = match (selected.first(), selected.last()) {
+            (Some(first), Some(last)) => (first.id, last.id),
+            _ => (part.notes[0].id, part.notes[part.notes.len() - 1].id),
+        };
+        let (project, part) = (project.clone(), part.clone());
+        let cache_path = PathManager::inst().cache_path.clone();
+        let task = cx.background_spawn(async move {
+            let replaced = RefCell::new(None);
+            let failed = RefCell::new(None);
+            let codec = UstPluginCodec { cache_dir: cache_path.to_string_lossy().into_owned() };
+            PluginRunner::new(&cache_path, codec, |event| *replaced.borrow_mut() = Some(event), |error| *failed.borrow_mut() = Some(error))
+                .execute(&project, &part, Some(first), Some(last), &plugin);
+            (replaced.into_inner(), failed.into_inner())
+        });
+        let main = main.downgrade();
+        cx.spawn_in(window, async move |this, cx| {
+            let (replaced, failed) = task.await;
+            let _ = this.update_in(cx, |_, window, cx| {
+                let Some(main) = main.upgrade() else {
+                    return;
+                };
+                if let Some(event) = replaced {
+                    main.update(cx, |main, _| {
+                        let remove_ids = event.to_remove.iter().map(|note| note.id).collect();
+                        main.start_undo_group("command.batch.plugin");
+                        main.execute(Box::new(RemoveNoteCommand::new(event.part, remove_ids)));
+                        let add = AddNoteCommand::new(main.doc().project(), event.part, event.to_add);
+                        main.execute(Box::new(add));
+                        main.end_undo_group();
+                    });
+                }
+                if let Some(error) = failed {
+                    let look = main.read(cx).look();
+                    crate::views::dialogs::message_box::show_error(window, cx, look, &error.error, &error.message);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// The layout of a selector's expression drop-down.
+    fn exp_dropdown_at(&self, selector: usize, main: &MainWindow, window: &Window) -> Option<expressions::Dropdown> {
+        let area = Self::layout(window).expressions();
+        let column = Rect::new(0.0, area.y, KEYBOARD_WIDTH, area.h);
+        let labels = expressions::dropdown_labels(main.doc().project());
+        let family = main.family();
+        let measure = |text: &str, size: f32| menus::measure_text(window, text, size, family);
+        Some(expressions::Dropdown::new(column, selector, &labels, &measure))
     }
 
     /// `SetPlayPosTickNotification`: `SetPlayPos`, then `MaybeAutoScroll` unless it pauses.
@@ -671,6 +1125,105 @@ impl PianoRoll {
         }
     }
 
+    /// `SelectableNote` of `NotesCanvasPointerMoved`: the open part's note under the pointer,
+    /// for the tools that pick notes or with Ctrl.
+    fn selectable_note_at(&self, (x, y): (f32, f32), ctrl: bool, window: &Window, cx: &Context<Self>) -> Option<NoteId> {
+        let notes = Self::layout(window).notes();
+        let over_phonemes = preferences::get().show_phoneme && Self::phoneme_band(window).contains(x, y);
+        if !notes.contains(x, y) || over_phonemes {
+            return None;
+        }
+        let tool = preferences::get().edit_tool.base_tool;
+        if !matches!(tool, CURSOR_TOOL | PEN_TOOL | ERASER_TOOL | KNIFE_TOOL) && !ctrl {
+            return None;
+        }
+        let main = self.main.upgrade()?;
+        let part = self.vm.part(main.read(cx).doc().project())?;
+        note_edit::hit_note(&self.vm, part, (x - notes.x) as f64, (y - notes.y) as f64).map(|hit| hit.note_id)
+    }
+
+    /// `NotesCanvas.SetHoveredNote`, running `hoverTimer` while the glow moves.
+    fn set_hovered_note(&mut self, note: Option<NoteId>, cx: &mut Context<Self>) {
+        let note = note.filter(|_| preferences::get().note_hover_glow);
+        if !self.hover_glow.set(note) {
+            return;
+        }
+        self.hover_last_frame = Instant::now();
+        if self.hover_timer_running {
+            return;
+        }
+        self.hover_timer_running = true;
+        self.hover_timer = Some(cx.spawn(async move |this, cx| loop {
+            cx.background_executor().timer(Duration::from_millis(note_hover::FRAME_MS)).await;
+            let running = this
+                .update(cx, |this, cx| {
+                    let now = Instant::now();
+                    let dt = now.duration_since(this.hover_last_frame).as_secs_f32();
+                    this.hover_last_frame = now;
+                    let (changed, running) = this.hover_glow.step(dt);
+                    if changed {
+                        cx.notify();
+                    }
+                    this.hover_timer_running = running;
+                    running
+                })
+                .unwrap_or(false);
+            if !running {
+                break;
+            }
+        }));
+    }
+
+    /// The cursors `NotesCanvasPointerMoved`, `PhonemeCanvasPointerMoved` and
+    /// `ExpCanvasPointerMoved` set without an edit; elsewhere the arrow.
+    fn hover_cursor(&self, (x, y): (f32, f32), ctrl: bool, window: &Window, cx: &Context<Self>) -> Option<CursorStyle> {
+        let main = self.main.upgrade()?;
+        let main = main.read(cx);
+        let project = main.doc().project();
+        let part = self.vm.part(project)?;
+        let band = Self::phoneme_band(window);
+        if preferences::get().show_phoneme && band.contains(x, y) {
+            let point = ((x - band.x) as f64, (y - band.y) as f64);
+            if self.alias_at(main, point, window).is_some() {
+                return None;
+            }
+            let hit = phonemes::hit_phoneme(&self.vm, project, part, point);
+            return hit.filter(|hit| hit.handle != phonemes::PhonemeHandle::Body).map(|_| cursors::SIZE_WE);
+        }
+        let notes = Self::layout(window).notes();
+        if !notes.contains(x, y) {
+            return None;
+        }
+        let point = ((x - notes.x) as f64, (y - notes.y) as f64);
+        let (tool, show_pitch, show_vibrato, lock_pitch, lock_vibrato) = {
+            let prefs = preferences::get();
+            let tool = prefs.edit_tool.base_tool;
+            (tool, prefs.show_pitch, prefs.show_vibrato, prefs.lock_unselected_notes_pitch, prefs.lock_unselected_notes_vibrato)
+        };
+        if ((5..=9).contains(&tool) || tool == ERASER_TOOL) && !ctrl {
+            return None;
+        }
+        let pitch_point_tool = tool == PITCH_POINT_TOOL && !ctrl;
+        if show_pitch && pitch::hit_pitch_point(&self.vm, project, part, &self.selection, lock_pitch, pitch_point_tool, point).is_some() {
+            return Some(cursors::HAND);
+        }
+        if pitch_point_tool {
+            return None;
+        }
+        if let Some(hit) = vibrato::hit_vibrato(&self.vm, project, part, &self.selection, lock_vibrato, point).filter(|_| show_vibrato) {
+            return Some(match hit.handle {
+                vibrato::VibratoHandle::Depth => cursors::SIZE_NS,
+                vibrato::VibratoHandle::Period => cursors::SIZE_WE,
+                _ => cursors::HAND,
+            });
+        }
+        match note_edit::hit_note(&self.vm, part, point.0, point.1) {
+            Some(hit) if hit.resize.is_some() => Some(cursors::SIZE_WE),
+            None if tool == CURSOR_TOOL || ctrl => Some(cursors::CROSS),
+            _ => None,
+        }
+    }
+
     /// The `PhonemeCanvas`: the 60 px band at the bottom of the notes canvas.
     fn phoneme_band(window: &Window) -> Rect {
         let notes = Self::layout(window).notes();
@@ -732,8 +1285,170 @@ impl PianoRoll {
         let Some(main) = self.main.upgrade() else {
             return;
         };
-        self.vm.load_part(main.read(cx).doc().project(), part_id, tick);
+        let project = main.read(cx).doc().project();
+        self.vm.load_part(project, part_id, tick);
         self.selection.clear();
+        self.hover_glow = note_hover::HoverGlow::default();
+        self.selectable_note = None;
+        // `SearchNoteViewModel.OnNext` on `LoadPartNotification`.
+        if let (Some(bar), Some(part)) = (self.search_bar.as_mut(), self.vm.part(project)) {
+            bar.search(part);
+            let found = bar.next();
+            self.select_search_match(project, found);
+        }
+    }
+
+    /// `PointToLineTick` on the timeline: the snap lines around the pointer, in project ticks.
+    fn timeline_line_ticks(&self, project: &UProject, layout: &PianoRollLayout, x: f32) -> Option<(i32, i32)> {
+        let part = self.vm.part(project)?;
+        let tick = note_edit::point_to_tick(&self.vm, (x - layout.timeline().x) as f64);
+        let (left, right) = self.vm.tick_to_line_tick(project, part.position, tick);
+        Some((left + part.position, right + part.position))
+    }
+
+    /// `TimelinePointerPressed`, `TimelinePointerMoved` and `TimelinePointerReleased`.
+    fn on_timeline_pointer(&mut self, main: &Entity<MainWindow>, layout: &PianoRollLayout, x: f32, released: bool, cx: &mut Context<Self>) {
+        let Some(drag) = self.timeline_drag else {
+            return;
+        };
+        let Some((left, right)) = self.timeline_line_ticks(main.read(cx).doc().project(), layout, x) else {
+            return;
+        };
+        match drag {
+            TimelineDrag::Seek if !released => main.update(cx, |main, cx| {
+                main.move_play_pos_tick(left);
+                cx.notify();
+            }),
+            TimelineDrag::Seek => {}
+            TimelineDrag::Range { start_x } => {
+                let moved = (x - start_x).abs() >= RANGE_SELECT_THRESHOLD;
+                // A release only clears the range when the pointer has not moved.
+                let range = if released {
+                    (!moved).then_some((0, 0))
+                } else if moved {
+                    self.timeline_line_ticks(main.read(cx).doc().project(), layout, start_x).map(|(start_left, start_right)| (start_left.min(left), start_right.max(right)))
+                } else {
+                    None
+                };
+                if let Some((start, end)) = range {
+                    main.update(cx, |main, cx| {
+                        main.set_range_selection(start, end);
+                        cx.notify();
+                    });
+                }
+            }
+        }
+        if released {
+            self.timeline_drag = None;
+        }
+    }
+
+    /// `NotesCanvas.OnPointerExited` when the pointer leaves the window, and the search bar's
+    /// `:pointerover` styles.
+    fn on_pointer_left(&mut self, cx: &mut Context<Self>) {
+        self.selectable_note = None;
+        self.set_hovered_note(None, cx);
+        if let Some(bar) = self.search_bar.as_mut().filter(|bar| bar.hovered.is_some()) {
+            bar.hovered = None;
+            cx.notify();
+        }
+    }
+
+    /// `NotesViewModel.SelectNote` and `FocusNoteNotification` for a search match.
+    fn select_search_match(&mut self, project: &UProject, found: Option<NoteId>) {
+        let Some(note_id) = found else {
+            return;
+        };
+        self.selection = vec![note_id];
+        self.selection_reversed = false;
+        let note = self.vm.part(project).and_then(|part| part.notes.iter().find(|note| note.id == note_id)).cloned();
+        if let Some(note) = note {
+            self.vm.focus_note(project, &note);
+        }
+    }
+
+    /// `PianoRollWindow.SearchNote`.
+    fn show_search_bar(&mut self, project: &UProject) {
+        let Some(part) = self.vm.part(project).filter(|part| !part.notes.is_empty()) else {
+            return;
+        };
+        let first_lyric = self.selected_notes(part).first().map(|note| note.lyric.clone());
+        self.search_bar = Some(SearchBar::show(part, first_lyric.as_deref(), self.search_note_mode));
+    }
+
+    /// `SearchBar.Hide`.
+    fn hide_search_bar(&mut self) {
+        if let Some(bar) = self.search_bar.take() {
+            self.search_note_mode = bar.note_mode;
+        }
+    }
+
+    fn search_bar_layout(&self, main: &MainWindow, layout: &PianoRollLayout, window: &mut Window) -> search_bar::BarLayout {
+        let family = main.family();
+        search_bar::layout(layout.notes(), main.strings(), &|text, size| menus::measure_text(window, text, size, family))
+    }
+
+    /// Clicks on the search bar's radio buttons, text box and buttons.
+    fn on_search_bar_click(&mut self, project: &UProject, hit: search_bar::Hit) {
+        let Some(part) = self.vm.part(project) else {
+            return;
+        };
+        let Some(bar) = self.search_bar.as_mut() else {
+            return;
+        };
+        // Every control but the text box takes the focus from it.
+        let gets_focus = hit == search_bar::Hit::Box && !bar.focused;
+        if hit == search_bar::Hit::Box {
+            bar.focused = true;
+        } else {
+            bar.lose_focus();
+        }
+        match hit {
+            search_bar::Hit::NoteMode => bar.set_note_mode(part, true),
+            search_bar::Hit::AliasMode => bar.set_note_mode(part, false),
+            // `Box_GotFocus`.
+            search_bar::Hit::Box => bar.all_selected |= gets_focus,
+            search_bar::Hit::Button(search_bar::Button::Next) => {
+                let found = bar.next();
+                self.select_search_match(project, found);
+            }
+            search_bar::Hit::Button(search_bar::Button::Prev) => {
+                let found = bar.prev();
+                self.select_search_match(project, found);
+            }
+            search_bar::Hit::Button(search_bar::Button::All) => {
+                self.selection = bar.matches().to_vec();
+                self.selection_reversed = false;
+            }
+            search_bar::Hit::Button(search_bar::Button::Close) => self.hide_search_bar(),
+            search_bar::Hit::Background => {}
+        }
+    }
+
+    /// `Box_KeyDown` while the search box has the focus.
+    fn on_search_key(&mut self, project: &UProject, event: &KeyDownEvent) {
+        let Some(part) = self.vm.part(project) else {
+            return;
+        };
+        let Some(bar) = self.search_bar.as_mut() else {
+            return;
+        };
+        let keystroke = &event.keystroke;
+        let m = keystroke.modifiers;
+        let shift_only = m.shift && !m.control && !m.alt && !m.platform;
+        let typed = keystroke.key_char.as_deref().filter(|_| !m.control && !m.alt);
+        match bar.key(part, &keystroke.key, shift_only, typed) {
+            SearchKey::Next => {
+                let found = bar.next();
+                self.select_search_match(project, found);
+            }
+            SearchKey::Prev => {
+                let found = bar.prev();
+                self.select_search_match(project, found);
+            }
+            SearchKey::Hide => self.hide_search_bar(),
+            SearchKey::Edited | SearchKey::Ignored => {}
+        }
     }
 
     fn layout(window: &Window) -> PianoRollLayout {
@@ -804,6 +1519,7 @@ impl PianoRoll {
                 undo_text: undo_key.map_or_else(|| undo.to_string(), |key| format!("{undo}: {}", strings.get(&key))),
                 // `SetUndoState` puts two spaces after the redo colon.
                 redo_text: redo_key.map_or_else(|| redo.to_string(), |key| format!("{redo}:  {}", strings.get(&key))),
+                plugin_names: self.legacy_plugin_names(),
             };
             notes_menu::menu_bar_items(strings, index, &state, &preferences::get())
         };
@@ -816,7 +1532,10 @@ impl PianoRoll {
             return;
         };
         self.bar_menu = Some(index);
-        self.popups = vec![MenuPopup { items, x: header_x, y: MENU_BAR_MARGIN + MENU_BAR_HEIGHT, highlighted: None, kind: menus::PopupKind::Menu }];
+        // Measured on the original: the submenu opens at the bottom of the 24 px toolbar row,
+        // below the row's margin as well as the header.
+        let y = 2.0 * MENU_BAR_MARGIN + MENU_BAR_HEIGHT;
+        self.popups = vec![MenuPopup { items, x: header_x, y, highlighted: None, kind: menus::PopupKind::Menu }];
         cx.notify();
     }
 
@@ -836,7 +1555,7 @@ impl PianoRoll {
         if !children.is_empty() && popup.items[index].enabled {
             let family = self.main.upgrade().map_or("", |main| main.read(cx).family());
             let layout = menus::popup_layout(window, &popup.entries(), family, popup.kind);
-            let above: f32 = popup.items[..index].iter().map(|item| if item.separator { menus::SEPARATOR_HEIGHT } else { menus::ITEM_HEIGHT }).sum();
+            let above: f32 = popup.items[..index].iter().map(ContextItem::height).sum();
             let (x, y) = (popup.x + layout.width, popup.y + above);
             let kind = popup.kind;
             self.popups.push(MenuPopup { items: children, x, y, highlighted: None, kind });
@@ -848,6 +1567,30 @@ impl PianoRoll {
     /// out of submenus, and Enter runs the item, as `OnSnapDivKeyDown` and `OnKeyKeyDown` do.
     fn on_popup_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
         let level = self.popups.len() - 1;
+        // In a top menu's own submenu, Left and Right move to the neighbouring header, unless
+        // Right opens the highlighted item's submenu.
+        if let Some(open) = self.bar_menu.filter(|_| level == 0) {
+            let opens_submenu = self.popups[0].highlighted.is_some_and(|index| !self.popups[0].items[index].children.is_empty());
+            let target = match key {
+                "left" => Some((open + BAR_SUBMENUS - 1) % BAR_SUBMENUS),
+                "right" if !opens_submenu => Some((open + 1) % BAR_SUBMENUS),
+                _ => None,
+            };
+            if let (Some(target), Some(main)) = (target, self.main.upgrade()) {
+                let bounds = {
+                    let main = main.read(cx);
+                    let headers = menus::piano_roll_menu(main.strings());
+                    menus::menu_bar_item_bounds(window, &headers, main.family())
+                };
+                if let Some(&(x, _)) = bounds.get(target) {
+                    self.open_bar_menu(target, MENU_BAR_MARGIN + x, window, cx);
+                    if let Some(popup) = self.popups.first_mut() {
+                        popup.highlighted = Some(0);
+                    }
+                }
+                return;
+            }
+        }
         let popup = &mut self.popups[level];
         let count = popup.items.len();
         if count == 0 {
@@ -875,7 +1618,7 @@ impl PianoRoll {
                     popup.highlighted = None;
                     self.on_popup_hover(level, index, window, cx);
                     if let Some(submenu) = self.popups.get_mut(level + 1) {
-                        submenu.highlighted = Some(0);
+                        submenu.highlighted = submenu.items.iter().position(|item| !item.separator);
                     }
                 } else if key == "enter" {
                     self.on_popup_click(level, index, window, cx);
@@ -1008,7 +1751,18 @@ impl PianoRoll {
                 let selection = self.selection.clone();
                 main.update(cx, |main, cx| main.edit_lyrics(part_id, &selection, window, cx));
             }
-            MenuAction::Dialog(dialog) => log::warn!("The piano roll's {dialog:?} dialog is not ported yet"),
+            MenuAction::Dialog(notes_menu::PendingDialog::PasteParams) => {
+                let selected = self.vm.part(project).map(|part| self.selected_notes(part).iter().map(|n| n.id).collect()).unwrap_or_default();
+                main.update(cx, |main, cx| main.paste_selected_params(part_id, selected, window, cx));
+            }
+            MenuAction::Dialog(notes_menu::PendingDialog::SearchNote) => self.show_search_bar(project),
+            MenuAction::Dialog(notes_menu::PendingDialog::NoteDefaults) => {
+                let look = main.read(cx).look();
+                crate::views::dialogs::note_defaults::open(window, cx, look);
+            }
+            MenuAction::LegacyPlugin(index) => self.run_legacy_plugin(main, index, window, cx),
+            MenuAction::PluginOpenFolder => cx.open_with_system(&PathManager::inst().plugins_path()),
+            MenuAction::PluginReload => self.legacy_plugins = plugin::load_all(&PathManager::inst().plugins_path()),
             MenuAction::NoteDelete => {
                 if !self.selection.is_empty() {
                     let edit = single("command.note.delete", Box::new(RemoveNoteCommand::new(part_id, std::mem::take(&mut self.selection))));
@@ -1033,10 +1787,58 @@ impl PianoRoll {
                 let edit = kind.edit();
                 main.update(cx, |main, _| main.edit_doc(|doc| edit.run(doc, part_id, &selected)));
             }
+            MenuAction::RenderBatch(kind) => self.run_render_batch(main, kind, window, cx),
+            MenuAction::Quantize => {
+                let selected = self.vm.part(project).map(|part| self.selected_notes(part).iter().map(|n| n.id).collect::<Vec<_>>()).unwrap_or_default();
+                let edit = openutau_doc::editing::QuantizeNotes::new(project.resolution() * 4 / self.vm.snap_div.max(1));
+                main.update(cx, |main, _| main.edit_doc(|doc| openutau_doc::editing::BatchEdit::run(&edit, doc, part_id, &selected)));
+            }
+            MenuAction::AddBreath => self.add_breath_note(main, window, cx),
+            MenuAction::CommonnoteCopy => {
+                if let Some(part) = self.vm.part(project) {
+                    let selected = self.selected_notes(part);
+                    let notes: Vec<UNote> = if selected.is_empty() { part.notes.clone() } else { selected.into_iter().cloned().collect() };
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(openutau_formats::commonnote::dumps(&notes, project)));
+                }
+            }
+            MenuAction::CommonnotePaste => self.commonnote_paste(main, window, cx),
+            MenuAction::SliderBatch(kind) => {
+                let selected = self.vm.part(project).map(|part| self.selected_notes(part).iter().map(|n| n.id).collect()).unwrap_or_default();
+                kind.open(main, part_id, selected, window, cx);
+            }
+            MenuAction::LyricsReplace => crate::views::dialogs::lyrics_replace::open(window, cx, main, part_id, &self.selection.iter().copied().collect::<Vec<_>>()),
+            MenuAction::NotePhonemizer(name) => {
+                let Some(part) = self.vm.part(project) else {
+                    return;
+                };
+                let commands = note_properties::phonemizer_commands(project, part, &self.selected_notes(part), name);
+                Self::execute_group(main, "command.property.edit", commands, cx);
+            }
         }
     }
 
     fn on_mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let was_editing = self.drag.is_some();
+        self.set_hovered_note(None, cx);
+        self.handle_mouse_down(event, window, cx);
+        let (x, y) = (f32::from(event.position.x), f32::from(event.position.y));
+        let layout = Self::layout(window);
+        let in_expressions = layout.expressions().contains(x, y);
+        if was_editing && self.drag.is_none() {
+            // A press while another edit holds the pointer only ends it.
+            self.cursor = None;
+        } else if event.button == MouseButton::Right && in_expressions {
+            self.cursor = Some(cursors::NO);
+        } else if event.button == MouseButton::Left && in_expressions {
+            self.cursor = None;
+        } else if !was_editing {
+            if let Some(cursor) = self.drag.as_ref().and_then(Drag::press_cursor) {
+                self.cursor = Some(cursor);
+            }
+        }
+    }
+
+    fn handle_mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus);
         self.value_tip_pointer = (f32::from(event.position.x), f32::from(event.position.y));
         // A press outside the open menu only dismisses it.
@@ -1053,10 +1855,38 @@ impl PianoRoll {
         let Some(main) = self.main.upgrade() else {
             return;
         };
+        if let Some(dropdown) = self.panel_dropdown.take() {
+            self.on_panel_dropdown_press(&main, dropdown, x, y, event.button == MouseButton::Left, cx);
+            cx.notify();
+            return;
+        }
+        // A press anywhere but on the focused text box takes the focus from it.
+        if self.panel_edit.is_some() && !self.press_on_panel_edit(&main, &layout, x, y, window, cx) {
+            self.commit_panel_edit(&main, cx);
+        }
+        // The drop-down dismisses on a press outside it, which goes no further.
+        if let Some((selector, _)) = self.exp_dropdown.take() {
+            let main_window = main.read(cx);
+            let chosen = self
+                .exp_dropdown_at(selector, main_window, window)
+                .and_then(|dropdown| dropdown.item_at(x, y))
+                .filter(|_| event.button == MouseButton::Left);
+            if let Some(item) = chosen {
+                self.curve_selection.clear();
+                main.update(cx, |main, _| main.edit_doc(|doc| expressions::choose(doc.project_mut(), selector, item)));
+            }
+            cx.notify();
+            return;
+        }
         let selector_column = Rect::new(0.0, layout.expressions().y, KEYBOARD_WIDTH, layout.expressions().h);
         if event.button == MouseButton::Left && preferences::get().show_expressions {
             if let Some(index) = expressions::selector_at(selector_column, x, y) {
                 self.select_expression(&main, index, cx);
+                return;
+            }
+            if let Some(index) = expressions::combo_at(selector_column, x, y) {
+                self.exp_dropdown = Some((index, None));
+                cx.notify();
                 return;
             }
         }
@@ -1074,6 +1904,49 @@ impl PianoRoll {
                 return;
             }
             self.lyric_box = None;
+            // The composition belonged to the closed box; the next box starts without it.
+            self.ime_marked = None;
+        }
+        if self.search_bar.is_some() {
+            let bar_layout = self.search_bar_layout(main.read(cx), &layout, window);
+            match search_bar::hit(&bar_layout, x, y) {
+                Some(hit) => {
+                    if event.button == MouseButton::Left {
+                        self.on_search_bar_click(main.read(cx).doc().project(), hit);
+                    }
+                    cx.notify();
+                    return;
+                }
+                None => {
+                    if let Some(bar) = self.search_bar.as_mut() {
+                        bar.lose_focus();
+                    }
+                }
+            }
+        }
+        if layout.timeline().contains(x, y) && matches!(event.button, MouseButton::Left | MouseButton::Right) {
+            if event.button == MouseButton::Left {
+                self.timeline_drag = Some(TimelineDrag::Seek);
+                self.on_timeline_pointer(&main, &layout, x, false, cx);
+                // `TimelineDoubleTapped`.
+                if event.click_count == 2 {
+                    main.update(cx, |main, cx| {
+                        main.set_range_selection(0, 0);
+                        cx.notify();
+                    });
+                }
+            } else {
+                self.timeline_drag = Some(TimelineDrag::Range { start_x: x });
+            }
+            cx.notify();
+            return;
+        }
+        // `KeyboardPointerPressed`: any button, while no key is held.
+        if layout.keyboard().contains(x, y) {
+            if self.keyboard_tone.is_none() {
+                self.play_keyboard_tone(&main, layout.keyboard(), y, cx);
+            }
+            return;
         }
         let project = main.read(cx).doc().project();
         if event.button == MouseButton::Middle && layout.notes().contains(x, y) {
@@ -1090,7 +1963,9 @@ impl PianoRoll {
         let exp_area = layout.expressions();
         if exp_area.contains(x, y) && matches!(event.button, MouseButton::Left | MouseButton::Right) && self.drag.is_none() {
             let right = event.button == MouseButton::Right;
-            let tool = (0..expressions::CURVE_TOOLS.len()).find(|&i| expressions::curve_tool_rect(exp_area, i).contains(x, y));
+            let tool = (0..expressions::CURVE_TOOLS.len())
+                .filter(|_| self.shows_curve_toolbar(main.read(cx).doc().project()))
+                .find(|&i| expressions::curve_tool_rect(exp_area, i).contains(x, y));
             match tool {
                 Some(index) if !right => self.curve_tool = index,
                 _ => {
@@ -1102,25 +1977,36 @@ impl PianoRoll {
             return;
         }
         let notes = layout.notes();
+        let no_modifiers = !event.modifiers.modified();
+        if matches!(event.button, MouseButton::Left | MouseButton::Right) && no_modifiers && notes.contains(x, y) && self.drag.is_none() {
+            // The press goes on as on the open part's notes, now in the other part.
+            let point = ((x - notes.x) as f64, (y - notes.y) as f64);
+            if let Some(other) = self.hit_other_part_note(project, point) {
+                self.open_other_part(&main, other, cx);
+            }
+        }
+        let project = main.read(cx).doc().project();
         if event.button == MouseButton::Right && notes.contains(x, y) && self.drag.is_none() {
             let point = ((x - notes.x) as f64, (y - notes.y) as f64);
             self.begin_right_press(&main, point, event.modifiers, (x, y), cx);
             cx.notify();
             return;
         }
+        let show_note_params = preferences::get().show_note_params;
+        if event.button == MouseButton::Right && show_note_params && layout.note_properties().contains(x, y) {
+            self.begin_panel_edit(&main, &layout, event.button, event.click_count, x, y, window, cx);
+            cx.notify();
+            return;
+        }
         if event.button != MouseButton::Left {
             return;
         }
-        let show_note_params = preferences::get().show_note_params;
-        let items = Self::toolbar_items(main.read(cx), &layout, window, show_note_params);
-        // The note properties column covers the toolbar buttons that overflow into it.
-        let covered_by_column = |x: f32| show_note_params && x >= layout.note_params_column().x;
-        let hit = items
-            .iter()
-            .find(|item| item.rect.contains(x, y) && (matches!(item.button, ToolbarButton::NoteParams) || !covered_by_column(x)));
-        if let Some(item) = hit {
+        if let Some(item) = Self::toolbar_item_at(main.read(cx), &layout, window, x, y) {
+            if let Some((_, state)) = self.toolbar_tip.as_mut() {
+                *state = ToolTipState::Dismissed;
+            }
             let main_window = main.read(cx);
-            self.on_toolbar_click(item, main_window.doc().project(), main_window.strings());
+            self.on_toolbar_click(&item, main_window.doc().project(), main_window.strings());
             cx.notify();
             return;
         }
@@ -1162,7 +2048,7 @@ impl PianoRoll {
             return;
         }
         if show_note_params && layout.note_properties().contains(x, y) {
-            self.begin_panel_edit(&main, &layout, x, y, cx);
+            self.begin_panel_edit(&main, &layout, event.button, event.click_count, x, y, window, cx);
             cx.notify();
             return;
         }
@@ -1293,6 +2179,41 @@ impl PianoRoll {
     }
 
     /// `OpenOtherPart`: opens another part of the track, keeping the view where it is.
+    /// `HitTestOtherPartNote`: the other part on the track whose note is at the point, or,
+    /// outside the open part, the part the point is in; `None` when the open part's note, pitch
+    /// point or vibrato handle is there.
+    fn hit_other_part_note(&self, project: &UProject, point: (f64, f64)) -> Option<PartId> {
+        let part = self.vm.part(project)?;
+        let (show_pitch, show_vibrato, lock_pitch, lock_vibrato, pitch_point_tool) = {
+            let prefs = preferences::get();
+            let pitch_point_tool = prefs.edit_tool.base_tool == PITCH_POINT_TOOL;
+            (prefs.show_pitch, prefs.show_vibrato, prefs.lock_unselected_notes_pitch, prefs.lock_unselected_notes_vibrato, pitch_point_tool)
+        };
+        let open_part_hit = note_edit::hit_note(&self.vm, part, point.0, point.1).is_some()
+            || (show_pitch && pitch::hit_pitch_point(&self.vm, project, part, &self.selection, lock_pitch, pitch_point_tool, point).is_some())
+            || (show_vibrato && vibrato::hit_vibrato(&self.vm, project, part, &self.selection, lock_vibrato, point).is_some());
+        if open_part_hit {
+            return None;
+        }
+        let tick = note_edit::point_to_tick(&self.vm, point.0) + part.position;
+        let tone = note_edit::point_to_tone_double(&self.vm, point.1);
+        // Parts later in the project are drawn on top in the parts panel, so they come first.
+        let others: Vec<&UVoicePart> =
+            project.parts.iter().rev().filter_map(UPart::as_voice).filter(|p| p.track_no == part.track_no && p.id != part.id).collect();
+        let note_hit = others.iter().find(|other| {
+            other.notes.iter().any(|note| {
+                other.position + note.position <= tick && tick <= other.position + note.end() && (tone - note.adjusted_tone() as f64).abs() <= 0.5
+            })
+        });
+        if let Some(other) = note_hit {
+            return Some(other.id);
+        }
+        if part.position <= tick && tick < part.end() {
+            return None;
+        }
+        others.iter().find(|other| other.position <= tick && tick < other.end()).map(|other| other.id)
+    }
+
     fn open_other_part(&mut self, main: &Entity<MainWindow>, part_id: PartId, cx: &mut Context<Self>) {
         let project = main.read(cx).doc().project();
         let (Some(open), Some(other)) = (self.vm.part(project), project.parts.iter().filter_map(UPart::as_voice).find(|p| p.id == part_id)) else {
@@ -1368,49 +2289,398 @@ impl PianoRoll {
         cx.notify();
     }
 
-    /// `SliderPointerPressed` and `VibratoEnableClicked` of `NotePropertiesControl`.
-    fn begin_panel_edit(&mut self, main: &Entity<MainWindow>, layout: &PianoRollLayout, x: f32, y: f32, cx: &mut Context<Self>) {
-        let project = main.read(cx).doc().project();
+    /// The press handlers of `NotePropertiesControl` and `NotePropertyExpression`: the sliders,
+    /// text boxes, buttons, combo boxes, toggle switch and check box of the panel.
+    #[allow(clippy::too_many_arguments)]
+    fn begin_panel_edit(
+        &mut self,
+        main: &Entity<MainWindow>,
+        layout: &PianoRollLayout,
+        button: MouseButton,
+        click_count: usize,
+        x: f32,
+        y: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use note_properties::{PanelHit, SliderTag};
+
+        let main_window = main.read(cx);
+        let (strings, family) = (main_window.strings(), main_window.family());
+        let project = main_window.doc().project();
         let Some(part) = self.vm.part(project) else {
             return;
         };
-        if self.selection.is_empty() {
-            return;
-        }
-        let values = self.panel_values(project, part);
-        let Some(hit) = note_properties::hit_test(layout.note_properties(), &values, x, y) else {
+        let values = self.panel_values(project, part, strings);
+        let measure = |text: &str, size: f32| menus::measure_text(window, text, size, family);
+        let Some(hit) = note_properties::hit_test(layout.note_properties(), &values, &self.panel_view, x, y, &measure) else {
             return;
         };
+        let right = button == MouseButton::Right;
+        let selected = self.selected_notes(part);
+        let presets = note_presets::current();
         match hit {
-            note_properties::PanelHit::Slider(slider) => {
+            PanelHit::Header(index) => {
+                if button == MouseButton::Left {
+                    self.panel_view.toggle(layout.note_properties(), &values, index);
+                }
+            }
+            // The expanders' content is disabled while no note is selected.
+            _ if self.selection.is_empty() => {}
+            PanelHit::Slider { enabled: false, .. } | PanelHit::Text { enabled: false, .. } => {}
+            PanelHit::Slider { slider, .. } if right => {
+                let (name_key, commands) = match slider.tag {
+                    SliderTag::AutoVibratoLength => return,
+                    SliderTag::Exp(index) => {
+                        let Some(exp) = values.expressions.get(index) else {
+                            return;
+                        };
+                        ("command.property.edit", note_properties::exp_commands(project, part, &selected, &exp.abbr, None))
+                    }
+                    tag => {
+                        let reset = tag.reset_value(&presets);
+                        let auto_vibrato = values.auto_vibrato_min_length();
+                        ("command.property.reset", note_properties::slider_commands(project, part, &selected, tag, reset, &presets, auto_vibrato))
+                    }
+                };
+                Self::execute_group(main, name_key, commands, cx);
+            }
+            // `OnComboBoxPointerPressed`: a right press resets the expression.
+            PanelHit::Combo(note_properties::ComboKind::ExpOptions(index), _) if right => {
+                if let Some(exp) = values.expressions.get(index) {
+                    let commands = note_properties::exp_commands(project, part, &selected, &exp.abbr, None);
+                    Self::execute_group(main, "command.property.edit", commands, cx);
+                }
+            }
+            _ if button != MouseButton::Left => {}
+            PanelHit::Slider { slider, .. } => {
                 main.update(cx, |main, _| main.start_undo_group("command.property.edit"));
                 self.drag = Some(Drag::PanelSlider(slider));
                 self.apply_panel_slider(main, slider, x, cx);
             }
-            note_properties::PanelHit::VibratoToggle => {
-                let selected = self.selected_notes(part);
-                let commands = note_properties::vibrato_toggle_commands(project, part, &selected, &note_presets::current());
-                main.update(cx, |main, cx| {
-                    main.start_undo_group("command.vibrato.edit");
-                    for command in commands {
-                        main.execute(command);
-                    }
-                    main.end_undo_group();
-                    cx.notify();
-                });
+            PanelHit::Text { field, rect, .. } => {
+                if self.panel_edit.as_ref().is_none_or(|edit| edit.field != field) {
+                    self.panel_edit = Some(note_properties::PanelEdit::new(field, values.field_text(field)));
+                    self.ime_marked = None;
+                }
+                if let Some(edit) = self.panel_edit.as_mut() {
+                    edit.click(x - rect.x, click_count, &measure);
+                }
+            }
+            PanelHit::Phonemizer(button) => {
+                // `OnPhonemizerButtonClicked` opens nothing on a note that extends another.
+                if !values.phonemizer_enabled {
+                    return;
+                }
+                let track_phonemizer = project.tracks.get(part.track_no).map_or("", |t| t.phonemizer_id.as_str());
+                let recent = preferences::get().recent_phonemizers.clone();
+                let items = note_properties::phonemizer_menu(strings, track_phonemizer, &recent);
+                let entries: Vec<menus::MenuEntry> = items.iter().map(ContextItem::entry).collect();
+                let menu = menus::popup_layout(window, &entries, family, menus::PopupKind::Context);
+                let window_height = f32::from(window.viewport_size().height);
+                let (menu_x, menu_y) = note_properties::phonemizer_menu_origin(button, menu.width, menu.height, window_height);
+                self.popups = vec![MenuPopup::context(items, menu_x, menu_y)];
+            }
+            PanelHit::Combo(combo, rect) => {
+                let items = note_properties::combo_items(combo, &values, &presets, strings);
+                let bottom = layout.note_properties().y + layout.note_properties().h;
+                let selected = note_properties::combo_selected(combo, &values);
+                self.panel_dropdown = Some(note_properties::ComboDropDown::new(combo, rect, &items, selected, bottom, &measure));
+            }
+            PanelHit::Save(kind) => self.save_panel_preset(main, kind, &values, selected.first().map(|note| (*note).clone()), window, cx),
+            PanelHit::Remove(kind) => self.remove_panel_preset(kind),
+            PanelHit::VibratoToggle => {
+                let commands = note_properties::vibrato_toggle_commands(project, part, &selected, &presets, values.auto_vibrato_min_length());
+                Self::execute_group(main, "command.vibrato.edit", commands, cx);
+            }
+            PanelHit::AutoVibratoCheck => self.update_panel_choices(|choices| choices.auto_vibrato_toggle = !choices.auto_vibrato_toggle),
+        }
+    }
+
+    fn execute_group(main: &Entity<MainWindow>, name_key: &'static str, commands: Vec<Box<dyn UCommand>>, cx: &mut Context<Self>) {
+        main.update(cx, |main, cx| {
+            main.start_undo_group(name_key);
+            for command in commands {
+                main.execute(command);
+            }
+            main.end_undo_group();
+            cx.notify();
+        });
+    }
+
+    /// The panel's choices, reset as `OnSelectNotes` does when the selection has changed.
+    fn panel_choices(&self) -> note_properties::PanelChoices {
+        let mut stored = self.panel_choices.borrow_mut();
+        if stored.0 != self.selection {
+            *stored = (self.selection.clone(), note_properties::PanelChoices::new(&note_presets::current()));
+        }
+        stored.1.clone()
+    }
+
+    fn update_panel_choices(&self, update: impl FnOnce(&mut note_properties::PanelChoices)) {
+        self.panel_choices();
+        update(&mut self.panel_choices.borrow_mut().1);
+    }
+
+    /// `OnTextBoxLostFocus`: the focused text box's changed text goes to the selected notes.
+    fn commit_panel_edit(&mut self, main: &Entity<MainWindow>, cx: &mut Context<Self>) {
+        let Some(edit) = self.panel_edit.take() else {
+            return;
+        };
+        self.ime_marked = None;
+        let Some(text) = edit.changed_text() else {
+            return;
+        };
+        if edit.field == note_properties::TextField::Number(note_properties::SliderTag::AutoVibratoLength) {
+            if let Ok(length) = text.trim().parse::<f64>() {
+                self.update_panel_choices(|choices| choices.auto_vibrato_length = length);
+            }
+            return;
+        }
+        let main_window = main.read(cx);
+        let project = main_window.doc().project();
+        let Some(part) = self.vm.part(project) else {
+            return;
+        };
+        let selected = self.selected_notes(part);
+        if selected.is_empty() {
+            return;
+        }
+        let values = self.panel_values(project, part, main_window.strings());
+        let commands = note_properties::text_commands(project, part, &selected, &values, edit.field, text, &note_presets::current());
+        Self::execute_group(main, "command.property.edit", commands, cx);
+    }
+
+    fn press_on_panel_edit(&self, main: &Entity<MainWindow>, layout: &PianoRollLayout, x: f32, y: f32, window: &Window, cx: &mut Context<Self>) -> bool {
+        let Some(edit) = &self.panel_edit else {
+            return false;
+        };
+        if !preferences::get().show_note_params {
+            return false;
+        }
+        let main = main.read(cx);
+        let Some(part) = self.vm.part(main.doc().project()) else {
+            return false;
+        };
+        let values = self.panel_values(main.doc().project(), part, main.strings());
+        let measure = |text: &str, size: f32| menus::measure_text(window, text, size, main.family());
+        let hit = note_properties::hit_test(layout.note_properties(), &values, &self.panel_view, x, y, &measure);
+        matches!(hit, Some(note_properties::PanelHit::Text { field, .. }) if field == edit.field)
+    }
+
+    /// Keys while a panel text box has the focus: Enter and Tab move the focus away, which
+    /// commits the text; the rest edit it.
+    fn on_panel_key(&mut self, main: &Entity<MainWindow>, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        let keystroke = &event.keystroke;
+        if matches!(keystroke.key.as_str(), "enter" | "tab") {
+            self.commit_panel_edit(main, cx);
+            return;
+        }
+        let Some(edit) = self.panel_edit.as_mut() else {
+            return;
+        };
+        if edit.text.key(event, cx) == crate::views::dialogs::text_box::TextBoxKey::Ignored {
+            let typed = keystroke.key_char.as_deref().filter(|_| !keystroke.modifiers.control && !keystroke.modifiers.alt);
+            if let Some(typed) = typed {
+                edit.text.replace_text_in_range(None, typed);
             }
         }
     }
 
+    /// The press while a panel drop-down is open: an item is chosen, anywhere else only
+    /// closes it.
+    fn on_panel_dropdown_press(&mut self, main: &Entity<MainWindow>, dropdown: note_properties::ComboDropDown, x: f32, y: f32, left: bool, cx: &mut Context<Self>) {
+        let main_window = main.read(cx);
+        let project = main_window.doc().project();
+        let Some(part) = self.vm.part(project) else {
+            return;
+        };
+        let values = self.panel_values(project, part, main_window.strings());
+        let count = note_properties::combo_items(dropdown.combo, &values, &note_presets::current(), main_window.strings()).len();
+        if let Some(item) = dropdown.item_at(count, x, y).filter(|_| left) {
+            self.choose_panel_dropdown_item(main, dropdown.combo, item, cx);
+        }
+    }
+
+    /// Keys while a panel drop-down is open, as the Avalonia `ComboBox` takes them: Up and Down
+    /// move the focus through the items, Enter and Space choose the focused one, and Escape,
+    /// Alt+Up, Alt+Down and F4 close it.
+    fn on_panel_dropdown_key(&mut self, main: &Entity<MainWindow>, keystroke: &gpui::Keystroke, cx: &mut Context<Self>) {
+        let Some(mut dropdown) = self.panel_dropdown else {
+            return;
+        };
+        let alt = keystroke.modifiers.alt;
+        match keystroke.key.as_str() {
+            "escape" | "f4" => self.panel_dropdown = None,
+            "up" | "down" if alt => self.panel_dropdown = None,
+            "enter" | "space" => {
+                self.panel_dropdown = None;
+                if let Some(item) = dropdown.focused {
+                    self.choose_panel_dropdown_item(main, dropdown.combo, item, cx);
+                }
+            }
+            "up" | "down" => {
+                let main_window = main.read(cx);
+                let Some(part) = self.vm.part(main_window.doc().project()) else {
+                    return;
+                };
+                let values = self.panel_values(main_window.doc().project(), part, main_window.strings());
+                let count = note_properties::combo_items(dropdown.combo, &values, &note_presets::current(), main_window.strings()).len();
+                dropdown.move_focus(count, if keystroke.key == "up" { -1 } else { 1 });
+                self.panel_dropdown = Some(dropdown);
+            }
+            _ => {}
+        }
+    }
+
+    fn choose_panel_dropdown_item(&mut self, main: &Entity<MainWindow>, combo: note_properties::ComboKind, item: usize, cx: &mut Context<Self>) {
+        let main_window = main.read(cx);
+        let project = main_window.doc().project();
+        let Some(part) = self.vm.part(project) else {
+            return;
+        };
+        let presets = note_presets::current();
+        let values = self.panel_values(project, part, main_window.strings());
+        if note_properties::combo_selected(combo, &values) == Some(item) {
+            return;
+        }
+        match combo {
+            note_properties::ComboKind::Preset(note_properties::PresetKind::Portamento) => {
+                self.update_panel_choices(|choices| choices.portamento_preset = Some(item));
+            }
+            note_properties::ComboKind::Preset(note_properties::PresetKind::Vibrato) => {
+                self.update_panel_choices(|choices| choices.vibrato_preset = Some(item));
+            }
+            note_properties::ComboKind::PitchShape => self.update_panel_choices(|choices| choices.pitch_shape = Some(item)),
+            note_properties::ComboKind::ExpOptions(_) => {}
+        }
+        let selected = self.selected_notes(part);
+        if let Some((name_key, commands)) = note_properties::combo_commands(project, part, &selected, &values, combo, item, &presets) {
+            Self::execute_group(main, name_key, commands, cx);
+        }
+    }
+
+    /// `OnSavePortamentoPreset` and `OnSaveVibratoPreset`: a `TypeInDialog` asks for the name.
+    fn save_panel_preset(
+        &mut self,
+        main: &Entity<MainWindow>,
+        kind: note_properties::PresetKind,
+        values: &note_properties::NoteValues,
+        first_note: Option<UNote>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::views::dialogs::type_in;
+
+        let look = main.read(cx).look();
+        let values = values.clone();
+        let this = cx.entity().downgrade();
+        let options = type_in::TypeInOptions { title: look.get("notedefaults.preset.namenew"), text: "", prompt: None, height: None };
+        type_in::open(
+            window,
+            cx,
+            look,
+            options,
+            Box::new(move |name, _, cx| {
+                if name.is_empty() {
+                    return;
+                }
+                let mut presets = (*note_presets::current()).clone();
+                match kind {
+                    note_properties::PresetKind::Portamento => {
+                        presets.portamento_presets.push(note_properties::portamento_preset_to_save(&name, first_note.as_ref(), &values));
+                    }
+                    note_properties::PresetKind::Vibrato => presets.vibrato_presets.push(note_properties::vibrato_preset_to_save(&name, &values)),
+                }
+                note_presets::set(presets);
+                note_presets::save(&PathManager::inst().note_presets_file_path());
+                let _ = this.update(cx, |_, cx| cx.notify());
+            }),
+        );
+    }
+
+    /// `RemoveAppliedPortamentoPreset` and `RemoveAppliedVibratoPreset`.
+    fn remove_panel_preset(&mut self, kind: note_properties::PresetKind) {
+        let choices = self.panel_choices();
+        let applied = match kind {
+            note_properties::PresetKind::Portamento => choices.portamento_preset,
+            note_properties::PresetKind::Vibrato => choices.vibrato_preset,
+        };
+        let Some(index) = applied else {
+            return;
+        };
+        let mut presets = (*note_presets::current()).clone();
+        let list_len = match kind {
+            note_properties::PresetKind::Portamento => presets.portamento_presets.len(),
+            note_properties::PresetKind::Vibrato => presets.vibrato_presets.len(),
+        };
+        if index >= list_len {
+            return;
+        }
+        match kind {
+            note_properties::PresetKind::Portamento => _ = presets.portamento_presets.remove(index),
+            note_properties::PresetKind::Vibrato => _ = presets.vibrato_presets.remove(index),
+        }
+        note_presets::set(presets);
+        note_presets::save(&PathManager::inst().note_presets_file_path());
+        self.update_panel_choices(|choices| match kind {
+            note_properties::PresetKind::Portamento => choices.portamento_preset = None,
+            note_properties::PresetKind::Vibrato => choices.vibrato_preset = None,
+        });
+    }
+
+    /// The wheel over the note properties scrolls its `ScrollViewer`.
+    fn scroll_note_properties(&mut self, layout: &PianoRollLayout, event: &ScrollWheelEvent, cx: &mut Context<Self>) {
+        let Some(main) = self.main.upgrade() else {
+            return;
+        };
+        let notches = match event.delta {
+            ScrollDelta::Lines(lines) => lines.y / 3.0,
+            ScrollDelta::Pixels(pixels) => f32::from(pixels.y) / 120.0,
+        };
+        let main = main.read(cx);
+        let project = main.doc().project();
+        let Some(part) = self.vm.part(project) else {
+            return;
+        };
+        let values = self.panel_values(project, part, main.strings());
+        let (x, y) = (f32::from(event.position.x), f32::from(event.position.y));
+        let delta = -notches * note_properties::WHEEL_NOTCH_SCROLL;
+        if let Some(dropdown) = self.panel_dropdown.as_mut() {
+            if dropdown.rect.contains(x, y) {
+                let count = note_properties::combo_items(dropdown.combo, &values, &note_presets::current(), main.strings()).len();
+                dropdown.scroll_by(count, delta);
+                cx.notify();
+                return;
+            }
+            self.panel_dropdown = None;
+        }
+        self.panel_view.scroll_by(layout.note_properties(), &values, delta);
+        cx.notify();
+    }
+
     /// `SliderPointerMoved`: `SetNoteParams` with the slider's value.
     fn apply_panel_slider(&mut self, main: &Entity<MainWindow>, slider: note_properties::SliderHit, x: f32, cx: &mut Context<Self>) {
-        let project = main.read(cx).doc().project();
+        let main_window = main.read(cx);
+        let project = main_window.doc().project();
         let Some(part) = self.vm.part(project) else {
             return;
         };
         let selected = self.selected_notes(part);
         let value = slider.value_at(x);
-        let commands = note_properties::slider_commands(project, part, &selected, slider.tag, value, &note_presets::current());
+        let values = self.panel_values(project, part, main_window.strings());
+        let commands = match slider.tag {
+            note_properties::SliderTag::AutoVibratoLength => {
+                self.update_panel_choices(|choices| choices.auto_vibrato_length = value);
+                cx.notify();
+                return;
+            }
+            note_properties::SliderTag::Exp(index) => match values.expressions.get(index) {
+                Some(exp) => note_properties::exp_commands(project, part, &selected, &exp.abbr, Some(value as f32)),
+                None => return,
+            },
+            tag => note_properties::slider_commands(project, part, &selected, tag, value, &note_presets::current(), values.auto_vibrato_min_length()),
+        };
         main.update(cx, |main, cx| {
             for command in commands {
                 main.execute(command);
@@ -1472,7 +2742,7 @@ impl PianoRoll {
                 self.selection = vec![note_id];
             }
             if !self.selection.is_empty() {
-                let items = notes_menu::note_menu(main_window.strings(), self.selection.len());
+                let items = notes_menu::note_menu(main_window.strings(), self.selection.len(), &self.legacy_plugin_names());
                 self.popups = vec![MenuPopup::context(items, menu_x, menu_y)];
             }
         } else if tool == ERASER_TOOL || pen_plus {
@@ -1599,11 +2869,12 @@ impl PianoRoll {
                 if !self.selection.contains(&note_id) {
                     self.selection = vec![note_id];
                 }
-                let position = part.notes.iter().find(|n| n.id == note_id).map_or(0, |n| n.position);
+                let (position, tone) = part.notes.iter().find(|n| n.id == note_id).map_or((0, 0), |n| (n.position, n.tone));
                 let x_offset = point.0 - self.vm.tick_tone_to_point(position as f64, 0.0).0;
                 let duplicate = only(false, false, true);
                 let state = note_edit::MoveState { note_id, start: point, x_offset, duplicate_pending: duplicate };
                 let name_key = if duplicate { "command.note.duplicate" } else { "command.note.move" };
+                self.start_edit_tone(main, tone, cx);
                 self.start_note_edit(main, Drag::Move(state), name_key, point, cx);
             }
             return;
@@ -1641,6 +2912,9 @@ impl PianoRoll {
             }
             cx.notify();
         });
+        if let Some((tone, _, _)) = new_note {
+            self.start_edit_tone(main, tone, cx);
+        }
     }
 
     /// `ExpCanvasPointerPressed`: the edit of the primary expression, begun and updated once
@@ -1705,6 +2979,11 @@ impl PianoRoll {
     fn primary_descriptor<'a>(&self, project: &'a UProject) -> Option<&'a UExpressionDescriptor> {
         let track = project.tracks.get(self.vm.part(project)?.track_no)?;
         expressions::primary_abbr(project).and_then(|abbr| track.try_get_exp_descriptor(&project.expressions, abbr))
+    }
+
+    /// `NotesViewModel.ShowCurveToolbar`.
+    fn shows_curve_toolbar(&self, project: &UProject) -> bool {
+        self.primary_descriptor(project).is_some_and(|descriptor| descriptor.kind == UExpressionType::Curve)
     }
 
     /// `CurveSelectionState.Update` and `CurveTransformState.Update`, which also moves the
@@ -1838,6 +3117,19 @@ impl PianoRoll {
             });
             return;
         }
+        // A move only follows the pointer, and its tone, once it has gone 4 px.
+        let pointer_tone = match &self.drag {
+            Some(Drag::Draw { note_id: Some(_) }) => Some(note_edit::point_to_tone(&self.vm, y)),
+            Some(Drag::Move(state)) if (x - state.start.0).abs() + (y - state.start.1).abs() >= 4.0 => Some(note_edit::point_to_tone(&self.vm, y)),
+            _ => None,
+        };
+        if let Some(tone) = pointer_tone {
+            self.follow_edit_tone(main, tone, cx);
+        }
+        let project = main.read(cx).doc().project();
+        let Some(part) = self.vm.part(project) else {
+            return;
+        };
         let mut edits = match &mut self.drag {
             Some(Drag::Draw { note_id: Some(note_id) }) => {
                 note_edit::draw_update(&self.vm, part, resolution, &note_presets::current(), *note_id, x, y)
@@ -1886,6 +3178,7 @@ impl PianoRoll {
     }
 
     fn end_note_edit(&mut self, main: &Entity<MainWindow>, cx: &mut Context<Self>) {
+        self.end_edit_tone(main, cx);
         match self.drag.take() {
             Some(Drag::Select { temp, .. }) => {
                 for id in temp {
@@ -1919,18 +3212,72 @@ impl PianoRoll {
             return;
         };
         if !self.popups.is_empty() {
+            let in_plugin_menu = self.popups.last().is_some_and(|popup| notes_menu::is_plugin_menu(&popup.items));
+            if in_plugin_menu && !event.keystroke.modifiers.modified() {
+                // `Enum.TryParse(plugin.Shortcut, out Key key)` is case-sensitive, so only
+                // capital letters become shortcuts.
+                let key = event.keystroke.key.as_str();
+                let shortcut = self.legacy_plugins.iter().position(|plugin| {
+                    plugin.shortcut.len() == 1 && plugin.shortcut.chars().all(|c| c.is_ascii_uppercase()) && plugin.shortcut.eq_ignore_ascii_case(key)
+                });
+                if let Some(index) = shortcut {
+                    self.close_popups();
+                    self.run_legacy_plugin(&main, index, window, cx);
+                    cx.notify();
+                    return;
+                }
+            }
             self.on_popup_key(&event.keystroke.key, window, cx);
             cx.notify();
             return;
         }
+        if self.exp_dropdown.is_some() && event.keystroke.key == "escape" {
+            self.exp_dropdown = None;
+            cx.notify();
+            return;
+        }
+        if self.panel_dropdown.is_some() {
+            self.on_panel_dropdown_key(&main, &event.keystroke, cx);
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        // The text boxes take the key's character here, so it must not reach the input handler
+        // as well.
         if self.lyric_box.is_some() {
             self.on_lyric_key(&main, event, cx);
+            cx.stop_propagation();
             return;
         }
         let m = event.keystroke.modifiers;
+        // A focused TextBox takes every key the window would handle.
+        if self.panel_edit.is_some() {
+            if event.keystroke.key == "f4" && m.alt && !m.control && !m.shift {
+                window.remove_window();
+                return;
+            }
+            self.on_panel_key(&main, event, cx);
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        if self.search_bar.as_ref().is_some_and(|bar| bar.focused) {
+            if event.keystroke.key == "f4" && m.alt && !m.control && !m.shift {
+                window.remove_window();
+                return;
+            }
+            let project = main.read(cx).doc().project();
+            self.on_search_key(project, event);
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
         let ctrl_only = m.control && !m.shift && !m.alt;
         let no_modifiers = !m.control && !m.shift && !m.alt;
         match event.keystroke.key.as_str() {
+            // The detached window hides in C#; here it closes as its close button does, and the
+            // next open makes it again.
+            "f4" if m.alt && !m.control && !m.shift => window.remove_window(),
             "enter" if no_modifiers && self.selection.len() == 1 => {
                 let project = main.read(cx).doc().project();
                 self.lyric_box = self.vm.part(project).and_then(|part| LyricBox::show(project, part, LyricTarget::Note(self.selection[0])));
@@ -1950,6 +3297,12 @@ impl PianoRoll {
             "a" if ctrl_only => {
                 let project = main.read(cx).doc().project();
                 self.selection = self.vm.part(project).map(|part| part.notes.iter().map(|n| n.id).collect()).unwrap_or_default();
+            }
+            // `LoadRenderedPitch` of the selected notes; nothing without a selection.
+            "r" if ctrl_only => {
+                if !self.selection.is_empty() {
+                    self.run_render_batch(&main, notes_menu::RenderBatch::LoadRenderedPitch, window, cx);
+                }
             }
             "space" if no_modifiers => main.update(cx, |main, cx| {
                 main.play_or_pause();
@@ -2391,6 +3744,12 @@ impl PianoRoll {
         self.ctrl_held = m.control && !m.shift && !m.alt;
         self.alt_held = m.alt && !m.control && !m.shift;
         self.value_tip_pointer = (f32::from(event.position.x), f32::from(event.position.y));
+        self.update_toolbar_tip(event.pressed_button.is_some(), window, cx);
+        if let (Some(_), Some(main)) = (self.keyboard_tone, self.main.upgrade()) {
+            // The key captures the pointer, so the tone follows it past the keyboard.
+            self.play_keyboard_tone(&main, Self::layout(window).keyboard(), self.value_tip_pointer.1, cx);
+            return;
+        }
         if let (Some(state), Some(main)) = (&self.keyboard_split, self.main.upgrade()) {
             let x = (self.value_tip_pointer.0 - Self::layout(window).notes().x) as f64;
             let (vm, part_id) = (&self.vm, self.vm.part_id);
@@ -2400,8 +3759,67 @@ impl PianoRoll {
             });
             return;
         }
+        if let (Some(dropdown), Some(main)) = (self.panel_dropdown, self.main.upgrade()) {
+            let (x, y) = self.value_tip_pointer;
+            let main = main.read(cx);
+            let item = self.vm.part(main.doc().project()).and_then(|part| {
+                let values = self.panel_values(main.doc().project(), part, main.strings());
+                let count = note_properties::combo_items(dropdown.combo, &values, &note_presets::current(), main.strings()).len();
+                dropdown.item_at(count, x, y)
+            });
+            if let Some(open) = self.panel_dropdown.as_mut().filter(|open| open.hovered != item) {
+                open.hovered = item;
+                cx.notify();
+            }
+            return;
+        }
+        if let (Some((selector, hovered)), Some(main)) = (self.exp_dropdown, self.main.upgrade()) {
+            let (x, y) = self.value_tip_pointer;
+            let item = self.exp_dropdown_at(selector, main.read(cx), window).and_then(|dropdown| dropdown.item_at(x, y));
+            if item != hovered {
+                self.exp_dropdown = Some((selector, item));
+                cx.notify();
+            }
+            return;
+        }
+        if let (Some(_), Some(main)) = (self.timeline_drag, self.main.upgrade()) {
+            self.on_timeline_pointer(&main, &Self::layout(window), self.value_tip_pointer.0, false, cx);
+            return;
+        }
+        if let (None, Some(_), Some(main)) = (&self.drag, &self.search_bar, self.main.upgrade()) {
+            let bar_layout = self.search_bar_layout(main.read(cx), &Self::layout(window), window);
+            let (x, y) = self.value_tip_pointer;
+            let hovered = search_bar::hit(&bar_layout, x, y);
+            if let Some(bar) = self.search_bar.as_mut().filter(|bar| bar.hovered != hovered) {
+                bar.hovered = hovered;
+                cx.notify();
+            }
+            if let Some(hit) = hovered {
+                self.selectable_note = None;
+                self.set_hovered_note(None, cx);
+                let cursor = (hit == search_bar::Hit::Box).then_some(CursorStyle::IBeam);
+                if cursor != self.cursor {
+                    self.cursor = cursor;
+                    cx.notify();
+                }
+                return;
+            }
+        }
+        if self.drag.is_some() {
+            if event.pressed_button == Some(MouseButton::Left) {
+                self.set_hovered_note(None, cx);
+            }
+        } else {
+            self.selectable_note = self.selectable_note_at(self.value_tip_pointer, self.ctrl_held, window, cx);
+            self.set_hovered_note(self.selectable_note, cx);
+        }
         let Some(drag) = &mut self.drag else {
             self.update_alias_hover(self.value_tip_pointer, window, cx);
+            let cursor = self.hover_cursor(self.value_tip_pointer, self.ctrl_held, window, cx);
+            if cursor != self.cursor {
+                self.cursor = cursor;
+                cx.notify();
+            }
             return;
         };
         let layout = Self::layout(window);
@@ -2469,8 +3887,22 @@ impl PianoRoll {
     fn on_mouse_up(&mut self, event: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
         let Some(main) = self.main.upgrade() else {
             self.drag = None;
+            self.timeline_drag = None;
             return;
         };
+        if self.keyboard_tone.is_some() {
+            self.end_keyboard_tone(&main, cx);
+            return;
+        }
+        let timeline_button = match self.timeline_drag {
+            Some(TimelineDrag::Seek) => Some(MouseButton::Left),
+            Some(TimelineDrag::Range { .. }) => Some(MouseButton::Right),
+            None => None,
+        };
+        if timeline_button == Some(event.button) {
+            self.on_timeline_pointer(&main, &Self::layout(window), f32::from(event.position.x), true, cx);
+            return;
+        }
         // `editState.MouseButton != args.InitialPressMouseButton`: another button's release.
         let right_drag = matches!(&self.drag, Some(Drag::PitchReset { .. } | Drag::Erase { right: true } | Drag::PhonemeReset))
             || matches!(&self.drag, Some(Drag::Exp(edit)) if edit.reset);
@@ -2495,6 +3927,8 @@ impl PianoRoll {
             return;
         }
         self.end_note_edit(&main, cx);
+        self.cursor = None;
+        self.set_hovered_note(self.selectable_note, cx);
         cx.notify();
     }
 
@@ -2518,24 +3952,26 @@ impl PianoRoll {
     }
 
     /// `NotesCanvasPointerWheelChanged`: scrolls, Shift scrolls sideways, Ctrl zooms the ticks
-    /// and Alt zooms the tones, at the pointer.
+    /// and Alt zooms the tones, at the pointer. The timeline always zooms the ticks.
     fn on_scroll_wheel(&mut self, event: &ScrollWheelEvent, window: &mut Window, cx: &mut Context<Self>) {
         let layout = Self::layout(window);
         let (x, y) = (f32::from(event.position.x), f32::from(event.position.y));
         let notes = layout.notes();
+        if layout.show_note_params && layout.note_properties().contains(x, y) {
+            self.scroll_note_properties(&layout, event, cx);
+            return;
+        }
         let on_scaler = layout.view_scaler().contains(x, y);
         if !notes.contains(x, y) && !layout.keyboard().contains(x, y) && !layout.timeline().contains(x, y) && !on_scaler {
             return;
         }
-        self.lyric_box = None;
-        let (mut dx, mut dy) = match event.delta {
+        if self.lyric_box.take().is_some() {
+            self.ime_marked = None;
+        }
+        let (dx, dy) = match event.delta {
             ScrollDelta::Lines(lines) => (lines.x, lines.y),
             ScrollDelta::Pixels(pixels) => (f32::from(pixels.x) / 120.0 * 3.0, f32::from(pixels.y) / 120.0 * 3.0),
         };
-        if event.modifiers.shift && dy == 0.0 {
-            dy = dx;
-            dx = 0.0;
-        }
         let notches = (dy / 3.0) as f64;
         let Some(main) = self.main.upgrade() else {
             return;
@@ -2546,16 +3982,21 @@ impl PianoRoll {
         if on_scaler {
             // `ViewScalerPointerWheelChanged` zooms about the middle of the view.
             self.vm.on_y_zoomed(Point::new(0.0, 0.5), 0.1 * notches);
-        } else if m.control {
+        } else if m.control || layout.timeline().contains(x, y) {
+            // `TimelinePointerWheelChanged` zooms the ticks with any modifier.
             self.vm.on_x_zoomed(project, anchor, 0.1 * notches);
         } else if m.alt {
             self.vm.on_y_zoomed(anchor, 0.1 * notches);
-        } else if m.shift || layout.timeline().contains(x, y) {
-            let tick_offset = self.vm.tick_offset - self.vm.viewport_ticks() / 8.0 * notches;
-            self.vm.set_tick_offset(project, tick_offset);
         } else {
-            let _ = dx;
-            self.vm.set_track_offset(self.vm.track_offset - self.vm.viewport_tracks() / 8.0 * notches);
+            // Shift turns the vertical wheel sideways; some platforms already send it sideways.
+            let (sideways, vertical) = if m.shift && dy != 0.0 { (dy, dx) } else { (dx, dy) };
+            if sideways != 0.0 {
+                let tick_offset = self.vm.tick_offset - self.vm.viewport_ticks() / 8.0 * (sideways / 3.0) as f64;
+                self.vm.set_tick_offset(project, tick_offset);
+            }
+            if vertical != 0.0 {
+                self.vm.set_track_offset(self.vm.track_offset - self.vm.viewport_tracks() / 8.0 * (vertical / 3.0) as f64);
+            }
         }
         cx.notify();
     }
@@ -2674,8 +4115,12 @@ impl PianoRoll {
         let expressions = layout.expressions();
         let mut exp_ticks = Layer::clipped(expressions);
         let mut exp_ops = Layer::default();
-        let exp_grid = TickGrid { width: expressions.w, height: expressions.h, show_bar: false, ..grid };
-        paint::tick_grid(&mut exp_ops, project, theme, &exp_grid, &bar_number_width);
+        // The original stacks two `TickBackground`s here; the second keeps the default
+        // `ShowBar="True"`, so the bar numbers, tempos and time signatures show here as well.
+        for show_bar in [false, true] {
+            let exp_grid = TickGrid { width: expressions.w, height: expressions.h, show_bar, ..grid };
+            paint::tick_grid(&mut exp_ops, project, theme, &exp_grid, &bar_number_width);
+        }
         exp_ticks.ops.extend(exp_ops.ops.into_iter().map(|op| translate(op, expressions.x, expressions.y)));
         list.layers.push(exp_ticks);
         let background_layers = list.layers.len();
@@ -2695,8 +4140,10 @@ impl PianoRoll {
             let bounce = self.playback_note.bounce(note, prefs.show_playback_note_bounce, playing, self.vm.track_height);
             (highlight, bounce)
         };
-        let phrases = if prefs.show_final_pitch { self.final_pitch_phrases(project, main, part) } else { Vec::new() };
-        notes_canvas(&mut notes_layer, &self.vm, project, part, &selection, theme, notes, window, family, &playback_effects, &phrases);
+        let hover_glow = |note| if prefs.note_hover_glow { self.hover_glow.glow(note) } else { 0.0 };
+        let phrases = if prefs.show_final_pitch || prefs.show_expressions { self.final_pitch_phrases(project, main, part) } else { Vec::new() };
+        let final_pitch_phrases: &[Arc<RenderPhrase>] = if prefs.show_final_pitch { &phrases } else { &[] };
+        notes_canvas(&mut notes_layer, &self.vm, project, part, &selection, theme, notes, window, family, &playback_effects, &hover_glow, final_pitch_phrases);
         let doc = main.doc();
         let is_playing = main.playback().is_playing();
         if !is_playing || has_range_selection(doc) {
@@ -2747,12 +4194,23 @@ impl PianoRoll {
 
         if prefs.show_expressions {
             let mut curves = Layer::clipped(expressions);
-            let view = expressions::CurveView { tick_offset: self.vm.tick_offset, tick_width: self.vm.tick_width };
-            expressions::paint_curves(&mut curves, expressions, project, part, &view, &self.curve_selection, theme);
+            let scene = expressions::CurveScene {
+                project,
+                part,
+                view: expressions::CurveView { tick_offset: self.vm.tick_offset, tick_width: self.vm.tick_width },
+                selection: &self.curve_selection,
+                selected_notes: &selection,
+                phrases: &phrases,
+                theme,
+                measure: &measure,
+            };
+            expressions::paint_curves(&mut curves, expressions, &scene);
             list.layers.push(curves);
-            let mut curve_tools = Layer::clipped(expressions);
-            expressions::paint_curve_tools(&mut curve_tools, expressions, self.curve_tool, theme);
-            list.layers.push(curve_tools);
+            if self.shows_curve_toolbar(project) {
+                let mut curve_tools = Layer::clipped(expressions);
+                expressions::paint_curve_tools(&mut curve_tools, expressions, self.curve_tool, theme);
+                list.layers.push(curve_tools);
+            }
             let column = Rect::new(0.0, expressions.y, KEYBOARD_WIDTH, expressions.h);
             expressions::paint_selectors(&mut list, column, project, theme, &measure);
         }
@@ -2782,11 +4240,36 @@ impl PianoRoll {
         piano_roll_toolbar::paint_toolbar(&mut toolbar, &items, &state, theme, layout.note_params_column(), &measure);
         list.layers.push(toolbar);
         if prefs.show_note_params {
-            let state = note_properties::PanelState { selected_count: self.selection.len(), values: self.panel_values(project, part) };
+            let color_name = project.tracks.get(part.track_no).filter(|_| prefs.use_track_color).map_or("Blue", |track| track.track_color.as_str());
+            let track_color = crate::theme::track_color_by_name(color_name);
+            let values = self.panel_values(project, part, main.strings());
+            let preedit = self.ime_marked.as_deref().filter(|_| self.lyric_box.is_none());
+            let state = note_properties::PanelState {
+                selected_count: self.selection.len(),
+                values: values.clone(),
+                view: self.panel_view,
+                edit: self.panel_edit.as_ref().map(|edit| (edit, preedit)),
+                focus_accent: track_color.accent,
+            };
             note_properties::paint_note_properties(&mut list, layout.note_properties(), &state, theme, main.strings(), &measure);
+            if let Some(dropdown) = &self.panel_dropdown {
+                let items = note_properties::combo_items(dropdown.combo, &values, &note_presets::current(), main.strings());
+                let selected = note_properties::combo_selected(dropdown.combo, &values);
+                dropdown.paint(&mut list, &items, selected, track_color.accent_light_semi(), theme);
+            }
+        }
+        if let Some(bar) = &self.search_bar {
+            // `NotesViewModel.LoadTrackColor`: `SelectedTrackAccentBrush`.
+            let color_name = project.tracks.get(part.track_no).filter(|_| prefs.use_track_color).map_or("Blue", |track| track.track_color.as_str());
+            let track = crate::theme::track_color_by_name(color_name);
+            let bar_layout = search_bar::layout(layout.notes(), main.strings(), &measure);
+            let mut layer = Layer::default();
+            let preedit = self.ime_marked.as_deref().filter(|_| self.lyric_box.is_none() && bar.focused);
+            search_bar::paint(&mut layer, bar, preedit, &bar_layout, theme, &track, main.strings(), &measure);
+            list.layers.push(layer);
         }
         if let Some(lyric_box) = &self.lyric_box {
-            lyric_box::paint(&mut list, lyric_box, layout.notes(), theme, main.strings(), &measure);
+            lyric_box::paint(&mut list, lyric_box, self.ime_marked.as_deref(), layout.notes(), theme, main.strings(), &measure);
         }
         if let Some(text) = self.value_tip_text(project, main.strings()) {
             // `ValueTipCanvas` spans the timeline to the expressions; the tip goes 21 px below
@@ -2809,27 +4292,55 @@ impl PianoRoll {
             }
             list.layers.push(tip);
         }
+        if let Some((selector, hovered)) = self.exp_dropdown {
+            if let Some(dropdown) = self.exp_dropdown_at(selector, main, window) {
+                let labels = expressions::dropdown_labels(project);
+                let selected = expressions::selector_item(project, selector);
+                let color_name = project.tracks.get(part.track_no).map_or("Blue", |track| track.track_color.as_str());
+                let selected_background = crate::theme::track_color_by_name(color_name).accent_light_semi();
+                dropdown.paint(&mut list, &labels, selected, hovered, selected_background, theme, &measure);
+            }
+        }
+        if let Some((button, ToolTipState::Shown(x, y))) = self.toolbar_tip {
+            let window_width = f32::from(window.viewport_size().width);
+            list.layers.push(toolbar_tip(main.strings().get(button.tip_key()), (x, y), window_width, theme, &measure));
+        }
         (list, background_layers)
     }
 
     /// The panel keeps showing a selected note that an undo took out of the part, as the
     /// original does until the selection changes.
-    fn panel_values(&self, project: &UProject, part: &UVoicePart) -> note_properties::NoteValues {
+    fn panel_values(&self, project: &UProject, part: &UVoicePart, strings: &Strings) -> note_properties::NoteValues {
         let presets = note_presets::current();
+        let selected = self.selected_notes(part);
+        let mut values = self.panel_note_values(project, part, &selected, &presets, strings);
+        values.choices = self.panel_choices();
+        values.expressions = note_properties::expression_values(project, part, &selected);
+        values
+    }
+
+    fn panel_note_values(
+        &self,
+        project: &UProject,
+        part: &UVoicePart,
+        selected: &[&UNote],
+        presets: &note_presets::NotePresets,
+        strings: &Strings,
+    ) -> note_properties::NoteValues {
         if self.selection.is_empty() {
-            return note_properties::NoteValues::defaults(&presets);
+            return note_properties::NoteValues::defaults(presets);
         }
         let mut shown = self.panel_note.borrow_mut();
-        if let Some(note) = part.notes.iter().find(|n| self.selection.contains(&n.id)) {
-            *shown = Some(note.clone());
+        if let Some(note) = selected.first() {
+            *shown = Some((*note).clone());
         }
         let Some(note) = shown.as_ref() else {
-            return note_properties::NoteValues::defaults(&presets);
+            return note_properties::NoteValues::defaults(presets);
         };
         let track_phonemizer = project.tracks.get(part.track_no).map_or("", |t| t.phonemizer_id.as_str());
-        let phonemizer = note_properties::phonemizer_text(note, track_phonemizer);
-        let mut values = note_properties::NoteValues::of_note(note, phonemizer, &presets);
-        values.tuning_bold |= self.selected_notes(part).iter().any(|n| n.tuning != 0);
+        let phonemizer = note_properties::phonemizer_text(note, track_phonemizer, strings);
+        let mut values = note_properties::NoteValues::of_note(note, phonemizer, presets);
+        values.tuning_bold |= selected.iter().any(|n| n.tuning != 0);
         values
     }
 
@@ -2840,6 +4351,74 @@ impl PianoRoll {
         let menu_right = menus::menu_bar_item_bounds(window, &menu, main.family()).last().map_or(0.0, |(x, w)| x + w);
         piano_roll_toolbar::toolbar_items(MENU_MARGIN + menu_right + MENU_GAP, layout.note_params_column(), show_note_params)
     }
+
+    /// The toolbar button at a point; the note properties column covers the buttons that
+    /// overflow into it.
+    fn toolbar_item_at(main: &MainWindow, layout: &PianoRollLayout, window: &Window, x: f32, y: f32) -> Option<ToolbarItem> {
+        let show_note_params = preferences::get().show_note_params;
+        let covered_by_column = |x: f32| show_note_params && x >= layout.note_params_column().x;
+        Self::toolbar_items(main, layout, window, show_note_params)
+            .into_iter()
+            .find(|item| item.rect.contains(x, y) && (matches!(item.button, ToolbarButton::NoteParams) || !covered_by_column(x)))
+    }
+
+    /// `ToolTip.Tip` on the toolbar: it opens at the pointer once it has rested `ShowDelay` on
+    /// a button, at once when it moves on from a button whose tip is open, and closes when it
+    /// leaves.
+    fn update_toolbar_tip(&mut self, pressed: bool, window: &Window, cx: &mut Context<Self>) {
+        let Some(main) = self.main.upgrade() else {
+            return;
+        };
+        let (x, y) = self.value_tip_pointer;
+        let free = !pressed && self.drag.is_none() && self.popups.is_empty() && self.panel_dropdown.is_none();
+        let hovered = if free { Self::toolbar_item_at(main.read(cx), &Self::layout(window), window, x, y).map(|item| item.button) } else { None };
+        let previous = self.toolbar_tip;
+        if previous.map(|(button, _)| button) == hovered {
+            return;
+        }
+        let was_shown = matches!(previous, Some((_, ToolTipState::Shown(..))));
+        self.toolbar_tip_timer = None;
+        self.toolbar_tip = hovered.map(|button| (button, if was_shown { ToolTipState::Shown(x, y) } else { ToolTipState::Waiting }));
+        if was_shown {
+            cx.notify();
+        }
+        let Some(button) = hovered.filter(|_| !was_shown) else {
+            return;
+        };
+        self.toolbar_tip_timer = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(TOOLTIP_SHOW_DELAY).await;
+            _ = this.update(cx, |this, cx| {
+                if this.toolbar_tip == Some((button, ToolTipState::Waiting)) {
+                    let (x, y) = this.value_tip_pointer;
+                    this.toolbar_tip = Some((button, ToolTipState::Shown(x, y)));
+                    cx.notify();
+                }
+            });
+        }));
+    }
+}
+
+/// Fluent's `ToolTip`, 20 px under where it opened: a square 1 px border of the base color at
+/// 0x99 around `SystemChromeMediumLowColor`, padding 8,5,8,7. It is a popup that may leave the
+/// window on the original; here it is shifted left to stay inside.
+fn toolbar_tip(text: &str, (x, y): (f32, f32), window_width: f32, theme: &Theme, measure: &dyn Fn(&str, f32) -> f32) -> Layer {
+    const PADDING: (f32, f32, f32, f32) = (8.0, 5.0, 8.0, 7.0);
+    const OFFSET_Y: f32 = 20.0;
+    const FONT_SIZE: f32 = 12.0;
+    let lines: Vec<&str> = text.split('\n').collect();
+    let text_width = lines.iter().map(|line| measure(line, FONT_SIZE)).fold(0.0, f32::max).ceil();
+    let row = line_height(FONT_SIZE);
+    let width = text_width + PADDING.0 + PADDING.2 + 2.0;
+    let height = row * lines.len() as f32 + PADDING.1 + PADDING.3 + 2.0;
+    let rect = Rect::new(x.min(window_width - width).max(0.0), y + OFFSET_Y, width, height);
+    let (background, base) = if theme.is_dark_mode { (gpui::rgb(0x2B2B2B), gpui::rgb(0xFFFFFF)) } else { (gpui::rgb(0xF2F2F2), gpui::rgb(0x000000)) };
+    let border = gpui::Rgba { a: 0x99 as f32 / 255.0, ..base };
+    let mut layer = Layer::default();
+    layer.bordered(rect, background, 0.0, 1.0, border);
+    for (i, line) in lines.iter().enumerate() {
+        layer.text(rect.x + 1.0 + PADDING.0, rect.y + 1.0 + PADDING.1 + row * i as f32, line.to_string(), FONT_SIZE, theme.foreground);
+    }
+    layer
 }
 
 fn translate(op: DrawOp, dx: f32, dy: f32) -> DrawOp {
@@ -2856,6 +4435,9 @@ fn translate(op: DrawOp, dx: f32, dy: f32) -> DrawOp {
         }
         DrawOp::HGradient { rect, left, right } => DrawOp::HGradient { rect: shift(rect), left, right },
         DrawOp::Shadow { rect, color, blur, spread } => DrawOp::Shadow { rect: shift(rect), color, blur, spread },
+        DrawOp::VGradientPolygon { points, top, bottom } => {
+            DrawOp::VGradientPolygon { points: points.into_iter().map(|(x, y)| (x + dx, y + dy)).collect(), top, bottom }
+        }
     }
 }
 
@@ -2941,6 +4523,7 @@ fn notes_canvas(
     window: &Window,
     family: &str,
     playback_effects: &dyn Fn(playback_note::NoteRef) -> (f32, f64),
+    hover_glow: &dyn Fn(NoteId) -> f32,
     final_pitch_phrases: &[Arc<RenderPhrase>],
 ) {
     let left_tick = vm.tick_offset - 480.0;
@@ -2998,7 +4581,7 @@ fn notes_canvas(
                 continue;
             }
             let effects = playback_effects((other.id, note.id));
-            note_body(layer, vm, other, index, offset, theme, area, window, family, OTHER_PART_OPACITY, false, effects);
+            note_body(layer, vm, other, index, offset, theme, area, window, family, OTHER_PART_OPACITY, false, effects, 0.0);
         }
     }
     for index in 0..part.notes.len() {
@@ -3008,7 +4591,7 @@ fn notes_canvas(
         }
         let selected = selection.contains(&note.id);
         let effects = playback_effects((part.id, note.id));
-        note_body(layer, vm, part, index, 0, theme, area, window, family, 1.0, selected, effects);
+        note_body(layer, vm, part, index, 0, theme, area, window, family, 1.0, selected, effects, hover_glow(note.id));
     }
     let (show_pitch, show_vibrato) = {
         let prefs = preferences::get();
@@ -3217,6 +4800,7 @@ fn note_body(
     opacity: f32,
     selected: bool,
     (highlight, bounce): (f32, f64),
+    hover_glow: f32,
 ) {
     let note = &part.notes[note_index];
     let (x, y) = vm.tick_tone_to_point((offset + note.position) as f64, note.adjusted_tone() as f64);
@@ -3238,6 +4822,7 @@ fn note_body(
     let brush = crate::theme::with_opacity(brush, opacity);
     let rect = Rect::new(area.x + left as f32, area.y + top as f32, width as f32, height as f32);
     layer.rounded(rect, brush, gpui::Corners::all(2.0));
+    note_hover::paint(layer, rect, brush, hover_glow);
     if vm.track_height < 10.0 || note.lyric.is_empty() {
         return;
     }
@@ -3290,6 +4875,9 @@ impl Render for PianoRoll {
         };
         let singer = self.vm.part(project).and_then(|part| project.tracks.get(part.track_no)).and_then(|track| track.singer_ref.as_ref());
         self.singer_images.update(singer, show_portrait, show_icon);
+        if self.singer_images.is_loading() {
+            window.request_animation_frame();
+        }
         let (mut background, behind_portrait) = self.scene(project, main, &layout, window);
         let foreground = DrawList { layers: background.layers.split_off(behind_portrait) };
         // `PortraitImage` sits at the top right of the notes canvas, 100 px from its right edge.
@@ -3330,17 +4918,30 @@ impl Render for PianoRoll {
                 gpui::deferred(gpui::anchored().position(point(px(popup.x), px(popup.y))).child(element)).with_priority(level + 1)
             })
             .collect();
+        let text_input = self.takes_text_input().then(|| {
+            let entity = cx.entity();
+            let focus = self.focus.clone();
+            canvas(|_, _, _| {}, move |bounds, _, window, cx| window.handle_input(&focus, gpui::ElementInputHandler::new(bounds, entity), cx))
+                .absolute()
+                .size_full()
+        });
 
         div()
             .id("piano-roll")
             .track_focus(&self.focus)
             .size_full()
             .bg(theme.background)
-            .font_family(family)
+            .ui_font(family)
+            .cursor(self.cursor.unwrap_or(CursorStyle::Arrow))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::on_mouse_down))
             .on_mouse_down(MouseButton::Middle, cx.listener(Self::on_mouse_down))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                if !*hovered {
+                    this.on_pointer_left(cx);
+                }
+            }))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up(MouseButton::Right, cx.listener(Self::on_mouse_up))
             .on_mouse_up(MouseButton::Middle, cx.listener(Self::on_mouse_up))
@@ -3369,9 +4970,89 @@ impl Render for PianoRoll {
                 .absolute()
                 .size_full(),
             )
+            .children(text_input)
             .child(render_menu_bar(&menu_items, self.bar_menu, &theme, family, window, cx))
             .children(popups)
             .into_any_element()
+    }
+}
+
+/// Characters that come without a key event, such as `SendInput`'s Unicode packets or an input
+/// method's result, for the lyric box or the focused search box, which draw the composition at
+/// their caret.
+impl gpui::EntityInputHandler for PianoRoll {
+    fn text_for_range(&mut self, _: std::ops::Range<usize>, _: &mut Option<std::ops::Range<usize>>, _: &mut Window, _: &mut Context<Self>) -> Option<String> {
+        Some(self.ime_marked.clone().unwrap_or_default())
+    }
+
+    fn selected_text_range(&mut self, _: bool, _: &mut Window, _: &mut Context<Self>) -> Option<gpui::UTF16Selection> {
+        let end = self.ime_marked.as_ref().map_or(0, |marked| marked.encode_utf16().count());
+        Some(gpui::UTF16Selection { range: end..end, reversed: false })
+    }
+
+    fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<std::ops::Range<usize>> {
+        self.ime_marked.as_ref().map(|marked| 0..marked.encode_utf16().count())
+    }
+
+    fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.ime_marked = None;
+        cx.notify();
+    }
+
+    fn replace_text_in_range(&mut self, _: Option<std::ops::Range<usize>>, text: &str, _: &mut Window, cx: &mut Context<Self>) {
+        self.ime_marked = None;
+        self.type_text(text, cx);
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        _: Option<std::ops::Range<usize>>,
+        text: &str,
+        _: Option<std::ops::Range<usize>>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ime_marked = (!text.is_empty()).then(|| text.to_string());
+        cx.notify();
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        range_utf16: std::ops::Range<usize>,
+        element_bounds: gpui::Bounds<gpui::Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Bounds<gpui::Pixels>> {
+        let main = self.main.upgrade()?;
+        let main = main.read(cx);
+        let family = main.family();
+        let layout = Self::layout(window);
+        let measure = |text: &str, size: f32| menus::measure_text(window, text, size, family);
+        // The handler's document is the composition alone, so the range's start is an offset
+        // into it.
+        let preedit = self.ime_marked.as_deref().map(|marked| {
+            let end = marked.char_indices().map(|(i, _)| i).chain([marked.len()]).find(|&i| marked[..i].encode_utf16().count() >= range_utf16.start);
+            &marked[..end.unwrap_or(marked.len())]
+        });
+        let caret = if let Some(lyric_box) = &self.lyric_box {
+            lyric_box::caret_bounds(lyric_box, layout.notes(), preedit, &measure)
+        } else if let Some(edit) = &self.panel_edit {
+            let part = self.vm.part(main.doc().project())?;
+            let values = self.panel_values(main.doc().project(), part, main.strings());
+            note_properties::caret_bounds(layout.note_properties(), &values, &self.panel_view, edit, preedit, &measure)?
+        } else {
+            let bar = self.search_bar.as_ref().filter(|bar| bar.focused)?;
+            let bar_layout = search_bar::layout(layout.notes(), main.strings(), &measure);
+            search_bar::caret_bounds(bar, &bar_layout, preedit, &measure)
+        };
+        Some(gpui::Bounds {
+            origin: element_bounds.origin + point(px(caret.x), px(caret.y)),
+            size: gpui::size(px(caret.w), px(caret.h)),
+        })
+    }
+
+    fn character_index_for_point(&mut self, _: gpui::Point<gpui::Pixels>, _: &mut Window, _: &mut Context<Self>) -> Option<usize> {
+        None
     }
 }
 
@@ -3380,6 +5061,8 @@ const MENU_BAR_MARGIN: f32 = 2.0;
 const MENU_BAR_HEIGHT: f32 = 20.0;
 /// The Batch header, whose last submenu is the `PluginMenu` that N opens.
 const BATCH_MENU: usize = 2;
+/// Edit, View and Batch open submenus; Lyrics Edit and Note Defaults run at once.
+const BAR_SUBMENUS: usize = 3;
 
 /// The headers open their submenu on a press, and while one is open, hovering another header
 /// moves the open submenu to it, as Avalonia's `Menu` does.
@@ -3427,8 +5110,11 @@ fn render_menu_bar(
                     }
                 }),
             )
-            .on_mouse_move(cx.listener(move |this, _: &MouseMoveEvent, window, cx| {
-                if this.bar_menu.is_some_and(|open| open != index) && index < 3 {
+            .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, window, cx| {
+                // Windows also reports a move when the pointer stays still, which would undo a
+                // switch made with the arrow keys.
+                let moved = this.menu_bar_pointer.replace(event.position) != Some(event.position);
+                if moved && this.bar_menu.is_some_and(|open| open != index) && index < BAR_SUBMENUS {
                     this.open_bar_menu(index, header_x, window, cx);
                 }
             }))

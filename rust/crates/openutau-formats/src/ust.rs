@@ -552,14 +552,15 @@ impl PluginUstCodec for UstPluginCodec {
     }
 }
 
-/// `Ust.WriteForSetParam`: one note per oto, for the setParam editor.
-pub fn write_for_set_param(project: &UProject, file_path: &Path, oto_files_and_aliases: &[(String, String)], cache_dir: &str) -> Result<()> {
+/// `Ust.WriteForSetParam`: one note per oto, for the setParam editor. `saved_project_file` is
+/// the project's path when it is saved.
+pub fn write_for_set_param(saved_project_file: Option<&str>, file_path: &Path, oto_files_and_aliases: &[(String, String)], cache_dir: &str) -> Result<()> {
     let mut out = String::new();
     push_line(&mut out, "[#SETTING]");
     push_line(&mut out, "Tempo=120");
     push_line(&mut out, "Tracks=1");
-    if project.saved {
-        push_line(&mut out, &format!("Project={}", project.file_path.replace(".ustx", ".ust")));
+    if let Some(project_file) = saved_project_file {
+        push_line(&mut out, &format!("Project={}", project_file.replace(".ustx", ".ust")));
     }
     let voice_dir = oto_files_and_aliases
         .first()

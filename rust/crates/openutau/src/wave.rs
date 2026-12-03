@@ -1,83 +1,158 @@
 //! Loads the audio of wave parts so the parts canvas can size and draw them.
 //!
-//! Only uncompressed WAV is read here; decoding the other formats belongs to
-//! openutau-audio, which replaces this module once it lands.
+//! As `UWavePart.Load` does, only what sizes the part is read here; the 44.1 kHz samples and
+//! their peaks are built on a worker thread, and [`apply_loaded_audio`] hands them to the parts
+//! on the UI thread. Until then a part draws without a waveform and plays silent.
 
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
+use openutau_audio::format::{get_stereo_samples, open_file, read_info};
 use openutau_core::format::wave_peaks::WavePeaks;
-use openutau_core::ustx::{UPart, UProject};
+use openutau_core::ustx::{UPart, UProject, UWavePart};
+use openutau_core::util::TimeAxis;
 
-pub struct DecodedWave {
-    pub channels: usize,
-    pub sample_rate: i32,
-    pub samples: Vec<f32>,
+/// `GetStereoSamples` resamples every file to this rate.
+const LOADED_SAMPLE_RATE: i32 = 44100;
+/// The length `UWavePart.Load` gives a part whose file cannot be opened.
+const MISSING_FILE_DURATION_MS: f64 = 10000.0;
+
+struct LoadedAudio {
+    file_duration_ms: f64,
+    channels: usize,
+    samples: Arc<Vec<f32>>,
+    peaks: Arc<WavePeaks>,
 }
+
+/// Files a worker is decoding, and the results no part has taken yet, both by file path.
+struct Loads {
+    pending: Vec<String>,
+    finished: Vec<(String, anyhow::Result<LoadedAudio>)>,
+}
+
+static LOADS: Mutex<Loads> = Mutex::new(Loads { pending: Vec::new(), finished: Vec::new() });
 
 pub fn load_wave_parts(project: &mut UProject) {
     let time_axis = project.time_axis.clone();
     for wave in project.parts.iter_mut().filter_map(UPart::as_wave_mut) {
-        match read_wav(Path::new(&wave.file_path)) {
-            Ok(decoded) => {
-                let frames = decoded.samples.len() / decoded.channels.max(1);
-                wave.file_duration_ms = frames as f64 * 1000.0 / decoded.sample_rate as f64;
-                wave.channels = decoded.channels as i32;
-                wave.sample_rate = decoded.sample_rate;
-                let samples = Arc::new(decoded.samples);
-                wave.peaks = Some(Arc::new(WavePeaks::new(samples.clone(), decoded.channels, decoded.sample_rate)));
-                wave.samples = Some(samples);
-                wave.missing = false;
-            }
-            Err(e) => {
-                log::warn!("Failed to load {}: {e}", wave.file_path);
-                wave.missing = true;
-            }
+        if let Err(e) = load_wave_part(wave, &time_axis) {
+            log::warn!("Failed to load {}: {e}", wave.file_path);
         }
-        wave.update_duration(&time_axis);
     }
 }
 
-pub fn read_wav(path: &Path) -> anyhow::Result<DecodedWave> {
-    let bytes = std::fs::read(path)?;
-    anyhow::ensure!(bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE", "not a WAV file");
-    let mut format = None;
-    let mut data = None;
-    let mut pos = 12;
-    while pos + 8 <= bytes.len() {
-        let id = &bytes[pos..pos + 4];
-        let size = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into()?) as usize;
-        let body = &bytes[pos + 8..(pos + 8 + size).min(bytes.len())];
-        match id {
-            b"fmt " if body.len() >= 16 => {
-                let tag = u16::from_le_bytes([body[0], body[1]]);
-                let channels = u16::from_le_bytes([body[2], body[3]]) as usize;
-                let rate = u32::from_le_bytes(body[4..8].try_into()?) as i32;
-                let bits = u16::from_le_bytes([body[14], body[15]]);
-                let tag = if tag == 0xFFFE && body.len() >= 26 { u16::from_le_bytes([body[24], body[25]]) } else { tag };
-                format = Some((tag, channels, rate, bits));
-            }
-            b"data" => data = Some(body),
-            _ => {}
-        }
-        pos += 8 + size + (size & 1);
+/// `UWavePart.Load`: any format `Wave.OpenFile` reads. A part whose file cannot be opened is
+/// marked missing and keeps a 10 s length, so it still shows; the error is only for the log.
+///
+/// A part that already knows its length from the project file skips even the header read.
+pub fn load_wave_part(wave: &mut UWavePart, time_axis: &TimeAxis) -> anyhow::Result<()> {
+    if wave.file_duration_ms > 0.0 && Path::new(&wave.file_path).is_file() {
+        wave.missing = false;
+        wave.update_duration(time_axis);
+        start_loading(wave.file_path.clone());
+        return Ok(());
     }
-    let (tag, channels, sample_rate, bits) = format.ok_or_else(|| anyhow::anyhow!("no fmt chunk"))?;
-    let data = data.ok_or_else(|| anyhow::anyhow!("no data chunk"))?;
-    anyhow::ensure!(channels > 0, "no channels");
-    let samples: Vec<f32> = match (tag, bits) {
-        (1, 8) => data.iter().map(|&b| (b as f32 - 128.0) / 128.0).collect(),
-        (1, 16) => data.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0).collect(),
-        (1, 24) => data
-            .chunks_exact(3)
-            .map(|c| (i32::from_le_bytes([0, c[0], c[1], c[2]]) >> 8) as f32 / 8_388_608.0)
-            .collect(),
-        (1, 32) => data
-            .chunks_exact(4)
-            .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]) as f32 / 2_147_483_648.0)
-            .collect(),
-        (3, 32) => data.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect(),
-        _ => anyhow::bail!("unsupported WAV format {tag}/{bits}"),
+    let info = match read_info(Path::new(&wave.file_path)) {
+        Ok(info) => info,
+        Err(e) => {
+            mark_missing(wave, time_axis);
+            return Err(e);
+        }
     };
-    Ok(DecodedWave { channels, sample_rate, samples })
+    wave.file_duration_ms = info.total_time_ms;
+    wave.channels = info.channels as i32;
+    wave.missing = false;
+    wave.update_duration(time_axis);
+    start_loading(wave.file_path.clone());
+    Ok(())
+}
+
+fn mark_missing(wave: &mut UWavePart, time_axis: &TimeAxis) {
+    wave.missing = true;
+    if wave.file_duration_ms == 0.0 {
+        wave.file_duration_ms = MISSING_FILE_DURATION_MS;
+    }
+    wave.update_duration(time_axis);
+}
+
+fn start_loading(path: String) {
+    {
+        let mut loads = LOADS.lock().unwrap();
+        if loads.pending.contains(&path) {
+            return;
+        }
+        loads.pending.push(path.clone());
+    }
+    let spawned = std::thread::Builder::new().name("wave-load".into()).spawn({
+        let path = path.clone();
+        move || {
+            let result = decode(&path);
+            LOADS.lock().unwrap().finished.push((path, result));
+        }
+    });
+    if let Err(e) = spawned {
+        let mut loads = LOADS.lock().unwrap();
+        loads.pending.retain(|p| *p != path);
+        loads.finished.push((path, Err(e.into())));
+    }
+}
+
+fn decode(path: &str) -> anyhow::Result<LoadedAudio> {
+    let started = std::time::Instant::now();
+    let file = open_file(Path::new(path))?;
+    let samples = Arc::new(get_stereo_samples(&file)?);
+    log::info!("Loaded {path} {:?}", started.elapsed());
+    let started = std::time::Instant::now();
+    let peaks = Arc::new(WavePeaks::new(samples.clone(), file.channels(), LOADED_SAMPLE_RATE));
+    log::info!("Built peaks {path} {:?}", started.elapsed());
+    Ok(LoadedAudio { file_duration_ms: file.total_time_ms(), channels: file.channels(), samples, peaks })
+}
+
+/// Gives finished audio to every part of its file still without samples, and starts loading
+/// for such parts nothing is loading, like those an undo brings back from before their audio
+/// arrived. Returns whether a part changed.
+pub fn apply_loaded_audio(project: &mut UProject) -> bool {
+    let finished = {
+        let mut loads = LOADS.lock().unwrap();
+        let finished = std::mem::take(&mut loads.finished);
+        loads.pending.retain(|path| !finished.iter().any(|(done, _)| done == path));
+        finished
+    };
+    let time_axis = project.time_axis.clone();
+    let mut changed = false;
+    for (path, result) in &finished {
+        let waiting = project.parts.iter_mut().filter_map(UPart::as_wave_mut).filter(|w| w.file_path == *path && w.samples.is_none());
+        for wave in waiting {
+            match result {
+                Ok(audio) => {
+                    wave.file_duration_ms = audio.file_duration_ms;
+                    wave.channels = audio.channels as i32;
+                    wave.missing = false;
+                    wave.sample_rate = LOADED_SAMPLE_RATE;
+                    wave.samples = Some(audio.samples.clone());
+                    wave.peaks = Some(audio.peaks.clone());
+                    wave.update_duration(&time_axis);
+                }
+                Err(e) => {
+                    log::error!("Failed to load wave part {path}: {e:#}");
+                    mark_missing(wave, &time_axis);
+                }
+            }
+            changed = true;
+        }
+    }
+    let unloaded: Vec<String> = project
+        .parts
+        .iter()
+        .filter_map(UPart::as_wave)
+        .filter(|w| w.samples.is_none() && !w.missing)
+        .map(|w| w.file_path.clone())
+        .collect();
+    if !unloaded.is_empty() {
+        let pending = LOADS.lock().unwrap().pending.clone();
+        for path in unloaded.into_iter().filter(|p| !pending.contains(p)) {
+            start_loading(path);
+        }
+    }
+    changed
 }

@@ -594,7 +594,7 @@ pub fn load_from(path: &Path) -> (SerializablePreferences, bool) {
 pub fn write_to(prefs: &SerializablePreferences, path: &Path) {
     let result = serde_json::to_string_pretty(prefs)
         .map_err(anyhow::Error::from)
-        .and_then(|json| std::fs::write(path, json).map_err(anyhow::Error::from));
+        .and_then(|json| super::write_utf8_with_bom(path, &json).map_err(anyhow::Error::from));
     if let Err(e) = result {
         log::error!("Failed to save prefs: {e}");
     }

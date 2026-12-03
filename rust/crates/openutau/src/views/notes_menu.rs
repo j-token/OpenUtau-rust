@@ -7,7 +7,7 @@ use openutau_doc::editing::{self, BatchEdit, LyricTransform};
 use openutau_core::util::preferences::SerializablePreferences;
 
 use crate::i18n::Strings;
-use crate::views::menus::{MenuEntry, MenuItem};
+use crate::views::menus::{MenuEntry, MenuItem, ITEM_HEIGHT, SEPARATOR_HEIGHT};
 use crate::views::pitch::PitchPointHit;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -22,6 +22,20 @@ pub enum MenuAction {
     NoteDelete,
     NoteMerge,
     Batch(BatchKind),
+    /// The batch edits that read the part's render phrases.
+    RenderBatch(RenderBatch),
+    /// `QuantizeNotes` to the snap unit.
+    Quantize,
+    /// `AddBreathNote`, after asking for the lyric.
+    AddBreath,
+    /// `CommonnoteCopy`: the selected notes, or all of the part, as commonnote clipboard text.
+    CommonnoteCopy,
+    /// `CommonnotePaste`: commonnote clipboard text as notes from the play position.
+    CommonnotePaste,
+    /// A batch edit whose amount a `SliderDialog` asks for.
+    SliderBatch(SliderBatch),
+    /// `ReplaceLyrics`: the `LyricsReplaceDialog`.
+    LyricsReplace,
     Undo,
     Redo,
     Cut,
@@ -35,8 +49,14 @@ pub enum MenuAction {
     PlaybackAutoScroll(i32),
     FullScreen,
     EditLyrics,
-    /// Items whose dialogs are not ported to the piano roll yet.
+    /// The legacy plugin at this index of the plugins found.
+    LegacyPlugin(usize),
+    PluginOpenFolder,
+    PluginReload,
+    /// Items that open a dialog or the search bar.
     Dialog(PendingDialog),
+    /// The note properties' phonemizer menu: the phonemizer of this name, or "Default".
+    NotePhonemizer(Option<String>),
 }
 
 /// The check box items of the Edit and View menus, each flipping a preference.
@@ -74,8 +94,66 @@ pub enum PendingDialog {
     PasteParams,
 }
 
-/// The batch edits of the menus that this port runs. The others need a dialog, the rendered
-/// pitch, the system clipboard or the phrase cache, and their items do nothing yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SliderBatch {
+    RandomizeTuning,
+    LengthenCrossfade,
+}
+
+impl SliderBatch {
+    pub fn title_key(self) -> &'static str {
+        match self {
+            SliderBatch::RandomizeTuning => "pianoroll.menu.notes.randomizetuning",
+            SliderBatch::LengthenCrossfade => "pianoroll.menu.notes.lengthencrossfade",
+        }
+    }
+
+    /// The `SliderDialog` arguments of `RandomizeTuning` and `LengthenCrossfade`.
+    pub fn range(self) -> crate::views::dialogs::slider_dialog::SliderRange {
+        use crate::views::dialogs::slider_dialog::SliderRange;
+        match self {
+            SliderBatch::RandomizeTuning => SliderRange { value: 20.0, min: 1.0, max: 100.0, tick: 1.0 },
+            SliderBatch::LengthenCrossfade => SliderRange { value: 0.5, min: 0.0, max: 1.0, tick: 0.1 },
+        }
+    }
+
+    pub fn edit(self, value: f64) -> Box<dyn BatchEdit> {
+        match self {
+            SliderBatch::RandomizeTuning => Box::new(editing::RandomizeTuning::new(value as i32)),
+            SliderBatch::LengthenCrossfade => Box::new(editing::LengthenCrossfade::new(value)),
+        }
+    }
+
+    /// Asks for the amount, then runs the edit on `selected` of the part.
+    pub fn open(
+        self,
+        main: &gpui::Entity<crate::views::main_window::MainWindow>,
+        part_id: openutau_core::ustx::PartId,
+        selected: Vec<NoteId>,
+        window: &mut gpui::Window,
+        cx: &mut gpui::App,
+    ) {
+        let look = main.read(cx).look();
+        let main = main.downgrade();
+        let on_finish = Box::new(move |value: f64, _: &mut gpui::Window, cx: &mut gpui::App| {
+            let edit = self.edit(value);
+            let _ = main.update(cx, |main, cx| {
+                main.edit_doc(|doc| edit.run(doc, part_id, &selected));
+                cx.notify();
+            });
+        });
+        crate::views::dialogs::slider_dialog::open(window, cx, look, look.get(self.title_key()), self.range(), on_finish);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RenderBatch {
+    LoadRenderedPitch,
+    RefreshRealCurves,
+    BakePitch,
+}
+
+/// The batch edits of the menus that run on the document alone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BatchKind {
     AddTailDash,
@@ -89,6 +167,8 @@ pub enum BatchKind {
     RandomizeTiming,
     RandomizePhonemeOffset,
     Lyric(LyricTransform),
+    RomajiToHiragana,
+    HiraganaToRomaji,
     HanziToPinyin,
     MoveSuffixToVoiceColor,
     AddPhoneticHints,
@@ -117,6 +197,14 @@ impl BatchKind {
             RandomizeTiming => Box::new(editing::RandomizeTiming),
             RandomizePhonemeOffset => Box::new(editing::RandomizePhonemeOffset),
             Lyric(transform) => Box::new(editing::SingleNoteLyricEdit(transform)),
+            RomajiToHiragana => Box::new(editing::CustomLyricEdit {
+                name: "pianoroll.menu.lyrics.romajitohiragana".into(),
+                transform: Box::new(romaji_to_hiragana),
+            }),
+            HiraganaToRomaji => Box::new(editing::CustomLyricEdit {
+                name: "pianoroll.menu.lyrics.hiraganatoromaji".into(),
+                transform: Box::new(openutau_phonemizers::wanakana::to_romaji),
+            }),
             HanziToPinyin => Box::new(editing::HanziToPinyin { romanize: Box::new(openutau_phonemizers::base::chinese::romanize) }),
             MoveSuffixToVoiceColor => Box::new(editing::MoveSuffixToVoiceColor),
             AddPhoneticHints => Box::new(editing::AddPhoneticHints::default()),
@@ -132,6 +220,30 @@ impl BatchKind {
     }
 }
 
+/// `RomajiToHiragana.Transform`. Its `CustomKanaMapping` keeps these marks as they are, so the
+/// text between them converts on its own.
+fn romaji_to_hiragana(lyric: &str) -> String {
+    const KEPT: &str = ".,:/!?~-‘’“”[](){}";
+    let mut hiragana = String::with_capacity(lyric.len());
+    let mut chunk = String::new();
+    for c in lyric.chars() {
+        if KEPT.contains(c) {
+            hiragana.push_str(&openutau_phonemizers::wanakana::to_hiragana(&std::mem::take(&mut chunk)));
+            hiragana.push(c);
+        } else {
+            chunk.push(c);
+        }
+    }
+    hiragana.push_str(&openutau_phonemizers::wanakana::to_hiragana(&chunk));
+    let hiragana = hiragana.replace('ゔ', "ヴ");
+    let has_kana = hiragana.chars().any(|c| ('ぁ'..='ん').contains(&c) || ('ァ'..='ヴ').contains(&c));
+    if has_kana {
+        hiragana
+    } else {
+        lyric.to_string()
+    }
+}
+
 /// A `MenuItemViewModel` with its command.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ContextItem {
@@ -141,17 +253,42 @@ pub struct ContextItem {
     pub enabled: bool,
     /// `Header="-"`: a separator line, never highlighted or run.
     pub separator: bool,
+    /// A separator whose menu style binds no `Height`, so it keeps the item's height.
+    separator_keeps_item_height: bool,
     pub action: Option<MenuAction>,
     pub children: Vec<ContextItem>,
 }
 
 impl ContextItem {
     pub fn new(header: impl Into<String>, action: Option<MenuAction>) -> Self {
-        ContextItem { header: header.into(), gesture: None, checked: None, enabled: true, separator: false, action, children: Vec::new() }
+        ContextItem {
+            header: header.into(),
+            gesture: None,
+            checked: None,
+            enabled: true,
+            separator: false,
+            separator_keeps_item_height: false,
+            action,
+            children: Vec::new(),
+        }
     }
 
-    fn separator() -> Self {
+    /// `Header="-", Height=1` in a menu that binds `Height`.
+    pub fn separator() -> Self {
         ContextItem { separator: true, ..Self::new("-", None) }
+    }
+
+    /// `Header="-"` in a menu that does not bind `Height`.
+    pub fn separator_row() -> Self {
+        ContextItem { separator_keeps_item_height: true, ..Self::separator() }
+    }
+
+    pub fn height(&self) -> f32 {
+        if self.separator && !self.separator_keeps_item_height {
+            SEPARATOR_HEIGHT
+        } else {
+            ITEM_HEIGHT
+        }
     }
 
     pub fn is_runnable(&self) -> bool {
@@ -177,12 +314,15 @@ impl ContextItem {
         self
     }
 
-    fn children(mut self, children: Vec<ContextItem>) -> Self {
+    pub fn children(mut self, children: Vec<ContextItem>) -> Self {
         self.children = children;
         self
     }
 
     pub fn entry(&self) -> MenuEntry {
+        if self.separator_keeps_item_height {
+            return MenuEntry::SeparatorRow;
+        }
         if self.separator {
             return MenuEntry::Separator;
         }
@@ -228,7 +368,7 @@ pub fn pitch_point_menu(strings: &Strings, note: &UNote, hit: &PitchPointHit) ->
 }
 
 /// The note menu for the selection, `selected` notes long.
-pub fn note_menu(strings: &Strings, selected: usize) -> Vec<ContextItem> {
+pub fn note_menu(strings: &Strings, selected: usize, plugin_names: &[String]) -> Vec<ContextItem> {
     let item = |key: &str, action: Option<MenuAction>| ContextItem::keyed(strings, key, action);
     let mut items = vec![
         item("context.note.copy", Some(MenuAction::NoteCopy)).gesture("Ctrl+C"),
@@ -243,8 +383,8 @@ pub fn note_menu(strings: &Strings, selected: usize) -> Vec<ContextItem> {
         item("pianoroll.menu.notes", None).children(notes),
         item("pianoroll.menu.lyrics", None).children(lyrics),
         item("pianoroll.menu.reset", None).children(resets),
-        item("pianoroll.menu.part.legacypluginexp", None).children(legacy_plugins(strings)),
-        // No external batch edits are loaded yet, so this stays empty.
+        item("pianoroll.menu.part.legacypluginexp", None).children(legacy_plugins(strings, plugin_names, ContextItem::separator_row())),
+        // External batch edits come from plugin assemblies, which this port does not load.
         item("pianoroll.menu.external", None),
         item("pianoroll.menu.lyrics.edit", Some(MenuAction::EditLyrics)),
         item("pianoroll.menu.notedefaults", Some(MenuAction::Dialog(PendingDialog::NoteDefaults))),
@@ -253,13 +393,22 @@ pub fn note_menu(strings: &Strings, selected: usize) -> Vec<ContextItem> {
     items
 }
 
-/// `LoadLegacyPlugins` with no plugins found: the separator and the folder commands.
-fn legacy_plugins(strings: &Strings) -> Vec<ContextItem> {
-    vec![
-        ContextItem::separator(),
-        ContextItem::keyed(strings, "pianoroll.menu.plugin.openfolder", None),
-        ContextItem::keyed(strings, "pianoroll.menu.plugin.reload", None),
-    ]
+/// `LoadLegacyPlugins`: the plugins found, by name, then a separator and the folder commands.
+/// The Batch menu binds the separator's `Height` and the notes context menu does not.
+fn legacy_plugins(strings: &Strings, plugin_names: &[String], separator: ContextItem) -> Vec<ContextItem> {
+    let mut items: Vec<ContextItem> =
+        plugin_names.iter().enumerate().map(|(index, name)| ContextItem::new(name.clone(), Some(MenuAction::LegacyPlugin(index)))).collect();
+    items.extend([
+        separator,
+        ContextItem::keyed(strings, "pianoroll.menu.plugin.openfolder", Some(MenuAction::PluginOpenFolder)),
+        ContextItem::keyed(strings, "pianoroll.menu.plugin.reload", Some(MenuAction::PluginReload)),
+    ]);
+    items
+}
+
+/// Whether a menu is the legacy plugin menu, whose plugins run on their shortcut keys.
+pub fn is_plugin_menu(items: &[ContextItem]) -> bool {
+    items.iter().any(|item| item.action == Some(MenuAction::PluginReload))
 }
 
 /// What the top menus show that the piano roll knows.
@@ -268,6 +417,7 @@ pub struct MenuBarState {
     pub can_redo: bool,
     pub undo_text: String,
     pub redo_text: String,
+    pub plugin_names: Vec<String>,
 }
 
 /// The items of the `Menu` header at `index` in PianoRoll.axaml: Edit, View, Batch, then the
@@ -331,8 +481,9 @@ pub fn menu_bar_items(strings: &Strings, index: usize, state: &MenuBarState, pre
                 item("pianoroll.menu.notes", None).children(notes),
                 item("pianoroll.menu.lyrics", None).children(lyrics),
                 item("pianoroll.menu.reset", None).children(resets),
+                // External batch edits come from plugin assemblies, which this port does not load.
                 item("pianoroll.menu.external", None),
-                item("pianoroll.menu.part.legacypluginexp", None).children(legacy_plugins(strings)),
+                item("pianoroll.menu.part.legacypluginexp", None).children(legacy_plugins(strings, &state.plugin_names, ContextItem::separator())),
             ]
         }
         _ => return None,
@@ -345,30 +496,32 @@ fn batch_lists(strings: &Strings) -> [Vec<ContextItem>; 3] {
     let item = |key: &str, action: Option<MenuAction>| ContextItem::keyed(strings, key, action);
     let batch = |key: &str, kind: Option<BatchKind>| item(key, kind.map(MenuAction::Batch));
     use BatchKind::*;
+    let render = |key: &str, kind: RenderBatch| item(key, Some(MenuAction::RenderBatch(kind)));
     let notes = vec![
-        batch("pianoroll.menu.notes.loadrenderedpitch", None).gesture("Ctrl+R"),
-        batch("pianoroll.menu.notes.refreshrealcurves", None),
+        // The original sets `InputGesture` on this item, but its menu template does not show it.
+        render("pianoroll.menu.notes.loadrenderedpitch", RenderBatch::LoadRenderedPitch),
+        render("pianoroll.menu.notes.refreshrealcurves", RenderBatch::RefreshRealCurves),
         batch("pianoroll.menu.notes.addtaildash", Some(AddTailDash)),
         batch("pianoroll.menu.notes.addtailrest", Some(AddTailRest)),
         batch("pianoroll.menu.notes.removetaildash", Some(RemoveTailDash)),
         batch("pianoroll.menu.notes.removetailrest", Some(RemoveTailRest)),
-        batch("pianoroll.menu.notes.addbreath", None),
+        item("pianoroll.menu.notes.addbreath", Some(MenuAction::AddBreath)),
         batch("pianoroll.menu.notes.octaveup", Some(OctaveUp)),
         batch("pianoroll.menu.notes.octavedown", Some(OctaveDown)),
-        batch("pianoroll.menu.notes.quantize", None),
+        item("pianoroll.menu.notes.quantize", Some(MenuAction::Quantize)),
         batch("pianoroll.menu.notes.autolegato", Some(AutoLegato)),
-        batch("pianoroll.menu.notes.commonnotecopy", None),
-        batch("pianoroll.menu.notes.commonnotepaste", None),
+        item("pianoroll.menu.notes.commonnotecopy", Some(MenuAction::CommonnoteCopy)),
+        item("pianoroll.menu.notes.commonnotepaste", Some(MenuAction::CommonnotePaste)),
         batch("pianoroll.menu.notes.fixoverlap", Some(FixOverlap)),
-        batch("pianoroll.menu.notes.bakepitch", None),
+        render("pianoroll.menu.notes.bakepitch", RenderBatch::BakePitch),
         batch("pianoroll.menu.notes.randomizetiming", Some(RandomizeTiming)),
         batch("pianoroll.menu.notes.randomizeoffset", Some(RandomizePhonemeOffset)),
-        batch("pianoroll.menu.notes.randomizetuning", None),
-        batch("pianoroll.menu.notes.lengthencrossfade", None),
+        item("pianoroll.menu.notes.randomizetuning", Some(MenuAction::SliderBatch(SliderBatch::RandomizeTuning))),
+        item("pianoroll.menu.notes.lengthencrossfade", Some(MenuAction::SliderBatch(SliderBatch::LengthenCrossfade))),
     ];
     let lyrics = vec![
-        batch("pianoroll.menu.lyrics.romajitohiragana", None),
-        batch("pianoroll.menu.lyrics.hiraganatoromaji", None),
+        batch("pianoroll.menu.lyrics.romajitohiragana", Some(RomajiToHiragana)),
+        batch("pianoroll.menu.lyrics.hiraganatoromaji", Some(HiraganaToRomaji)),
         batch("pianoroll.menu.lyrics.javcvtocv", Some(Lyric(LyricTransform::JapaneseVcvToCv))),
         batch("pianoroll.menu.notes.hanzitopinyin", Some(HanziToPinyin)),
         batch("pianoroll.menu.lyrics.removetonesuffix", Some(Lyric(LyricTransform::RemoveToneSuffix))),
@@ -379,7 +532,7 @@ fn batch_lists(strings: &Strings) -> [Vec<ContextItem>; 3] {
         batch("pianoroll.menu.lyrics.dashtoplus", Some(Lyric(LyricTransform::DashToPlus))),
         batch("pianoroll.menu.lyrics.dashtoplustilda", Some(Lyric(LyricTransform::DashToPlusTilda))),
         batch("pianoroll.menu.lyrics.insertslur", Some(InsertSlur)),
-        batch("lyricsreplace.replace", None),
+        item("lyricsreplace.replace", Some(MenuAction::LyricsReplace)),
     ];
     let resets = vec![
         batch("pianoroll.menu.notes.reset.all", Some(ResetAll)),
@@ -436,10 +589,60 @@ mod tests {
     fn merging_is_offered_only_for_more_than_one_note() {
         let strings = Strings::new("en-US");
 
-        let one = note_menu(&strings, 1);
-        let two = note_menu(&strings, 2);
+        let one = note_menu(&strings, 1, &[]);
+        let two = note_menu(&strings, 2, &[]);
 
         assert_eq!(two.len(), one.len() + 1);
         assert_eq!(two[2].action, Some(MenuAction::NoteMerge));
+    }
+
+    #[test]
+    fn romaji_turns_to_hiragana_around_the_kept_marks() {
+        assert_eq!(romaji_to_hiragana("ka.ri"), "か.り");
+        assert_eq!(romaji_to_hiragana("vu"), "ヴ");
+    }
+
+    #[test]
+    fn a_lyric_without_kana_after_conversion_is_kept() {
+        assert_eq!(romaji_to_hiragana("123"), "123");
+    }
+
+    #[test]
+    fn the_first_notes_batch_item_loads_the_rendered_pitch_without_a_shown_gesture() {
+        let strings = Strings::new("en-US");
+
+        let [notes, _, _] = batch_lists(&strings);
+
+        assert_eq!(notes[0].action, Some(MenuAction::RenderBatch(RenderBatch::LoadRenderedPitch)));
+        assert_eq!(notes[0].gesture, None);
+        assert_eq!(notes[1].action, Some(MenuAction::RenderBatch(RenderBatch::RefreshRealCurves)));
+    }
+
+    #[test]
+    fn the_plugin_menu_lists_the_plugins_before_the_folder_commands() {
+        let strings = Strings::new("en-US");
+
+        let items = legacy_plugins(&strings, &["Lyrics (L)".to_string()], ContextItem::separator());
+
+        assert_eq!(items[0].action, Some(MenuAction::LegacyPlugin(0)));
+        assert!(items[1].separator);
+        assert_eq!(items[2].action, Some(MenuAction::PluginOpenFolder));
+        assert_eq!(items[3].action, Some(MenuAction::PluginReload));
+        assert!(is_plugin_menu(&items));
+    }
+
+    #[test]
+    fn the_note_context_plugin_menu_separator_keeps_the_item_height_and_the_batch_one_is_one_pixel() {
+        let strings = Strings::new("en-US");
+
+        let context_menu = note_menu(&strings, 1, &[]);
+        let state = MenuBarState { can_undo: false, can_redo: false, undo_text: String::new(), redo_text: String::new(), plugin_names: Vec::new() };
+        let batch_menu = menu_bar_items(&strings, 2, &state, &SerializablePreferences::default()).unwrap();
+        let plugins_of = |items: &[ContextItem]| items.iter().find(|item| is_plugin_menu(&item.children)).unwrap().children.clone();
+
+        assert_eq!(plugins_of(&context_menu)[0].height(), 24.0);
+        assert!(matches!(plugins_of(&context_menu)[0].entry(), MenuEntry::SeparatorRow));
+        assert_eq!(plugins_of(&batch_menu)[0].height(), 1.0);
+        assert!(matches!(plugins_of(&batch_menu)[0].entry(), MenuEntry::Separator));
     }
 }

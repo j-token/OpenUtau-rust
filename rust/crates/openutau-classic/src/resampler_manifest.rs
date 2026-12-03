@@ -11,6 +11,7 @@ use serde::Deserialize;
 pub struct ResamplerManifest {
     /// Keyed by lower-cased abbreviation.
     pub expressions: IndexMap<String, UExpressionDescriptor>,
+    #[serde(deserialize_with = "openutau_core::util::yaml_bool::deserialize")]
     pub expression_filter: bool,
     pub files: Vec<String>,
 }

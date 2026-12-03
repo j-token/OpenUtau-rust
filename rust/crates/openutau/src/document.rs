@@ -5,8 +5,9 @@ use std::path::{Path, PathBuf};
 
 use openutau_classic::singer_manager::SingerManager;
 use openutau_core::api;
-use openutau_core::ustx::{MissingSinger, SingerRef, UProject, ValidateOptions};
+use openutau_core::ustx::{MissingSinger, SingerRef, UPart, UProject, UTrack, UWavePart, ValidateOptions};
 use openutau_core::util::path_manager::PathManager;
+use openutau_doc::commands::{AddPartCommand, AddTrackCommand};
 use openutau_doc::{DocManager, PhonemizerPaths, UCommand, Waker};
 use openutau_formats::{formats, ImportEnv};
 
@@ -20,7 +21,7 @@ impl ImportEnv for AppImportEnv {
 
 /// Registers the phonemizers this build ships and searches installed singers. The project given
 /// on the command line is read before the document manager exists, and needs both.
-fn register_phonemizers_and_singers() {
+pub fn register_phonemizers_and_singers() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         openutau_phonemizers::register_builtin_phonemizers();
@@ -53,22 +54,67 @@ pub fn new_doc_manager(waker: Waker) -> DocManager {
 }
 
 /// `Formats.ReadProject` followed by `UProject.AfterLoad`; any supported format is accepted.
-pub fn read_project(path: &Path) -> anyhow::Result<UProject> {
+pub fn read_project(files: &[PathBuf]) -> anyhow::Result<UProject> {
     register_phonemizers_and_singers();
-    let files = [PathBuf::from(path)];
-    let Some(mut project) = formats::read_project(&files, &AppImportEnv)? else {
-        anyhow::bail!("Nothing to load in {}", path.display());
+    let Some(mut project) = formats::read_project(files, &AppImportEnv)? else {
+        anyhow::bail!("Nothing to load");
     };
     openutau_formats::after_load(&mut project);
-    attach_singers_and_phonemizers(&mut project);
+    attach_singers_and_phonemizers(&mut project.tracks);
     crate::wave::load_wave_parts(&mut project);
     Ok(project)
 }
 
+/// `Formats.ReadProjects`: each file read on its own, for importing its tracks.
+pub fn read_projects(paths: &[PathBuf]) -> anyhow::Result<Vec<UProject>> {
+    register_phonemizers_and_singers();
+    formats::read_projects(paths, &AppImportEnv)
+}
+
+/// `Formats.ImportTracks`. The original edits the project in place and sends a load
+/// notification, so the import cannot be undone and clears the undo history.
+pub fn import_tracks(doc: &mut DocManager, loaded_projects: Vec<UProject>, import_tempo: bool) {
+    if loaded_projects.is_empty() {
+        return;
+    }
+    let saved = doc.project().saved;
+    let mut project = std::mem::replace(doc.project_mut(), openutau_core::format::ustx::create());
+    let initial_tracks = project.tracks.len();
+    let initial_parts = project.parts.len();
+    formats::import_tracks(&mut project, loaded_projects, import_tempo);
+    attach_singers_and_phonemizers(&mut project.tracks[initial_tracks..]);
+    let time_axis = project.time_axis.clone();
+    for wave in project.parts[initial_parts..].iter_mut().filter_map(UPart::as_wave_mut) {
+        if let Err(e) = crate::wave::load_wave_part(wave, &time_axis) {
+            log::warn!("Failed to load {}: {e}", wave.file_path);
+        }
+    }
+    project.saved = saved;
+    doc.load_project(project);
+}
+
+/// `MainWindowViewModel.ImportAudio`: the audio on a new track at the start of the project.
+pub fn import_audio(doc: &mut DocManager, path: &Path) -> anyhow::Result<()> {
+    let mut part = UWavePart::default();
+    part.set_file_path(&path.to_string_lossy());
+    if let Err(e) = crate::wave::load_wave_part(&mut part, &doc.project().time_axis.clone()) {
+        log::error!("Failed to load wave part {}: {e:#}", path.display());
+    }
+    let track_no = doc.project().tracks.len();
+    part.track_no = track_no;
+    let mut track = UTrack::new_for(&doc.project().tracks);
+    track.track_no = track_no;
+    doc.start_undo_group(Some("command.import.audio"), false);
+    doc.execute(Box::new(AddTrackCommand::new(track)));
+    doc.execute(Box::new(AddPartCommand::new(UPart::Wave(part))));
+    doc.end_undo_group();
+    Ok(())
+}
+
 /// The singer and phonemizer half of `UTrack.AfterLoad`. A phonemizer this build does not
 /// have falls back to the default one, as an unknown phonemizer type does in the original.
-fn attach_singers_and_phonemizers(project: &mut UProject) {
-    for track in &mut project.tracks {
+fn attach_singers_and_phonemizers(tracks: &mut [UTrack]) {
+    for track in tracks {
         if track.singer_ref.is_none() {
             if let Some(id) = track.singer.as_deref().filter(|id| !id.is_empty()) {
                 let singer = SingerManager::inst().get_singer(id).unwrap_or_else(|| MissingSinger::create(id));

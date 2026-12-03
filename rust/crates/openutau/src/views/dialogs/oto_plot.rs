@@ -468,8 +468,8 @@ impl OtoPlot {
         line(window, &[(offset_x, height), (overlap_x, 1.0), (cutoff_x, 1.0), (cutoff_x, height)], 2.0, envelope);
         let lime = gpui::rgb(0x00FF00);
         let red = gpui::rgb(0xFF0000);
-        line(window, &[(overlap_x + 0.5, 0.0), (overlap_x + 0.5, full_height)], 1.0, lime);
-        line(window, &[(preutter_x + 0.5, 0.0), (preutter_x + 0.5, full_height)], 1.0, red);
+        line(window, &[(overlap_x, 0.0), (overlap_x, full_height)], 1.0, lime);
+        line(window, &[(preutter_x, 0.0), (preutter_x, full_height)], 1.0, red);
         paint_label(window, cx, "OVL", bounds.origin + point(px(overlap_x as f32), px(height as f32)), lime);
         paint_label(window, cx, "PRE", bounds.origin + point(px(preutter_x as f32), px(height as f32)), red);
     }

@@ -93,9 +93,89 @@ pub const SCROLL_RIGHT: Icon = icon("scroll-right", 20.0, "M 20 10 L 0 0 L 0 20 
 pub const SCROLL_UP: Icon = icon("scroll-up", 20.0, "M 0 20 L 20 20 L 10 0 Z");
 pub const SCROLL_DOWN: Icon = icon("scroll-down", 20.0, "M 0 0 L 20 0 L 10 20 Z");
 
+/// The custom theme Edit button: the 24 px pencil scaled by 0.6 about the 18 px box's centre
+/// and moved 2 px up and left, which this view box reproduces.
+pub const THEME_EDIT: Icon = Icon {
+    name: "theme-edit",
+    width: 18.0,
+    height: 18.0,
+    view_box: (-8.0 / 3.0, -8.0 / 3.0, 30.0, 30.0),
+    data: "M14.06,9L15,9.94L5.92,19H5V18.08L14.06,9M17.66,3C17.41,3 17.15,3.1 16.96,3.29L15.13,5.12L18.88,8.87L20.71,7.04C21.1,6.65 21.1,6 20.71,5.63L18.37,3.29C18.17,3.09 17.92,3 17.66,3M14.06,6.19L3,17.25V21H6.75L17.81,9.94L14.06,6.19Z",
+};
+pub const THEME_DELETE: Icon = icon(
+    "theme-delete",
+    18.0,
+    "M7.03 2.81c-.23 0-.38.17-.38.37v1.27h-2.65c-.19 0-.38.17-.38.37v.29c0 .21.19.37.38.37h.26v8.9c0 .21.19.37.38.37h8.7c.23 0 .38-.17.38-.42V5.68h.26c.23 0 .38-.17.38-.37v-.29c0-.21-.15-.42-.38-.42h-2.65V3.22c0-.21-.15-.42-.38-.42H7.05zm.76 1.04h2.42v.75h-2.38v-.75zm-2.49 1.79h7.4v8.23H5.29V6.28zm1.82 1.49a.38.38 0 0 0-.38.42v4.32c0 .21.19.42.38.42h.42a.38.38 0 0 0 .38-.42V7.77a.38.38 0 0 0-.38-.42h-.42zm3.37 0a.38.38 0 0 0-.38.42v4.32c0 .21.15.42.38.42h.38a.38.38 0 0 0 .38-.42V7.77a.38.38 0 0 0-.38-.42h-.38z",
+);
+
+/// A Material Design icon of SingerFlyout.axaml: its 24 px grid in a `Viewbox` of `size`.
+const fn mdi(name: &'static str, size: f32, data: &'static str) -> Icon {
+    Icon { name, width: size, height: size, view_box: (0.0, 0.0, 24.0, 24.0), data }
+}
+
+pub const FLYOUT_INSTALL: Icon = mdi("flyout-install", 18.0, "M19,13H13V19H11V13H5V11H11V5H13V11H19V13Z");
+pub const FLYOUT_FOLDER: Icon = mdi(
+    "flyout-folder",
+    18.0,
+    "M20,18H4V8H20M20,6H12L10,4H4C2.89,4 2,4.89 2,6V18A2,2 0 0,0 4,20H20A2,2 0 0,0 22,18V8C22,6.89 21.1,6 20,6Z",
+);
+pub const FLYOUT_FOLDER_PLUS: Icon = mdi(
+    "flyout-folder-plus",
+    18.0,
+    "M12,12H14V10H16V12H18V14H16V16H14V14H12V12M22,8V18C22,19.11 21.11,20 20,20H4C2.89,20 2,19.11 2,18V6C2,4.89 2.89,4 4,4H10L12,6H20C21.11,6 22,6.89 22,8M20,8H4V18H20V8Z",
+);
+pub const FLYOUT_CLEAR: Icon = mdi(
+    "flyout-clear",
+    18.0,
+    "M19,6.41L17.59,5L12,10.59L6.41,5L5,6.41L10.59,12L5,17.59L6.41,19L12,13.41L17.59,19L19,17.59L13.41,12L19,6.41Z",
+);
+pub const FLYOUT_REFRESH: Icon = mdi(
+    "flyout-refresh",
+    18.0,
+    "M17.65,6.35C16.2,4.9 14.21,4 12,4A8,8 0 0,0 4,12A8,8 0 0,0 12,20C15.73,20 18.84,17.45 19.73,14H17.65C16.83,16.33 14.61,18 12,18A6,6 0 0,1 6,12A6,6 0 0,1 12,6C13.66,6 15.14,6.69 16.22,7.78L13,11H20V4L17.65,6.35Z",
+);
+pub const FLYOUT_LEFT: Icon = mdi("flyout-left", 16.0, "M15.41,16.58L10.83,12L15.41,7.41L14,6L8,12L14,18L15.41,16.58Z");
+pub const FLYOUT_RIGHT: Icon = mdi("flyout-right", 16.0, "M8.59,16.58L13.17,12L8.59,7.41L10,6L16,12L10,18L8.59,16.58Z");
+/// The favorite badge's stars, pre-scaled to its 14 px interior.
+pub const STAR_OUTLINE: Icon = icon(
+    "star-outline",
+    14.0,
+    "M7.00,8.91L4.50,10.42L5.16,7.57L2.95,5.65L5.86,5.41L7.00,2.72L8.14,5.41L11.05,5.65L8.84,7.57L9.50,10.42M13.65,4.82L8.87,4.40L7.00,0.00L5.13,4.40L0.35,4.82L3.97,7.96L2.89,12.64L7.00,10.16L11.11,12.64L10.02,7.96L13.65,4.82Z",
+);
+pub const STAR_FILLED: Icon = icon(
+    "star-filled",
+    14.0,
+    "M7.00,10.16L11.11,12.64L10.02,7.96L13.65,4.82L8.87,4.40L7.00,0.00L5.13,4.40L0.35,4.82L3.97,7.96L2.89,12.64L7.00,10.16Z",
+);
+
+/// The welcome page's 16 px VS Code icons, which a 24 px `Viewbox` scales by 1.5.
+const fn welcome(name: &'static str, data: &'static str) -> Icon {
+    Icon { name, width: 24.0, height: 24.0, view_box: (0.0, 0.0, 16.0, 16.0), data }
+}
+
+pub const WELCOME_NEW: Icon = welcome(
+    "welcome-new",
+    "M4.00024 7H3.00024V4H0.000244141V3H3.00024V0H4.00024V3H7.00024V4H4.00024V7ZM10.5002 1.09998L13.9003 4.59998L14.0002 5V13.5L13.5002 14H3.50024L3.00024 13.5V8H4.00024V13H13.0002V6H9.00024V2H5.00024V1H10.2002L10.5002 1.09998ZM10.0002 2V5H12.9003L10.0002 2Z",
+);
+pub const WELCOME_OPEN: Icon = welcome(
+    "welcome-open",
+    "M6 5.9142L8.06065 3.85356L8.06065 3.14645L5.91421 1L5.2071 1.70711L5.25 1.75L5.24998 1.75002L5.49997 2H5.5L6.49999 3H3.5C2.83696 3 2.20107 3.2634 1.73223 3.73224C1.26339 4.20108 1 4.83696 1 5.5C1 6.16305 1.26339 6.79893 1.73223 7.26777C2.20107 7.73661 2.83696 8 3.5 8H4V7H3.5C3.10218 7 2.72064 6.84197 2.43934 6.56066C2.15804 6.27936 2 5.89783 2 5.5C2 5.10218 2.15804 4.72065 2.43934 4.43934C2.72064 4.15804 3.10218 4 3.5 4H5V4.00003H5.49996L5.49999 4H6.49999L5.2071 5.29289L5.20711 5.29291L5.2071 5.29292L5.91421 6.00003L6 5.91423V5.9142ZM11 2H8.32838L7.32839 1H12L12.71 1.29L15.71 4.29L16 5V14L15 15H6L5 14V9.00003V6.50003L6 7.34699V14H15V6H11V2ZM12 2V5H15L12 2Z",
+);
+
+/// The graph editor's help button: a `Stretch="Uniform"` path, so its bounds fill the 16 px.
+pub const HELP: Icon = Icon {
+    name: "help",
+    width: 16.0,
+    height: 16.0,
+    view_box: (2.0, 2.0, 20.0, 20.0),
+    data: "M11,18H13V16H11V18M12,2A10,10 0 0,0 2,12A10,10 0 0,0 12,22A10,10 0 0,0 22,12A10,10 0 0,0 12,2M12,20C7.59,20 4,16.41 4,12C4,7.59 7.59,4 12,4C16.41,4 20,7.59 20,12C20,16.41 16.41,20 12,20M12,6A4,4 0 0,0 8,10H10A2,2 0 0,1 12,8A2,2 0 0,1 14,10C14,12 11,11.75 11,15H13C13,12.75 16,12.5 16,10A4,4 0 0,0 12,6Z",
+};
+
 const ALL: &[&Icon] = &[
     &SEEK_START, &PLAY, &PAUSE, &SEEK_END, &LOOP, &METRONOME, &MUTE, &SOLO, &SETTINGS, &MIX_FX, &ADD_TRACK,
     &GEAR, &MAGNIFY, &PLAY_FILE, &WARNING, &CHEVRON, &SCROLL_LEFT, &SCROLL_RIGHT, &SCROLL_UP, &SCROLL_DOWN,
+    &FLYOUT_INSTALL, &FLYOUT_FOLDER, &FLYOUT_FOLDER_PLUS, &FLYOUT_CLEAR, &FLYOUT_REFRESH, &FLYOUT_LEFT, &FLYOUT_RIGHT,
+    &STAR_OUTLINE, &STAR_FILLED, &WELCOME_NEW, &WELCOME_OPEN, &THEME_EDIT, &THEME_DELETE, &HELP,
 ];
 
 impl Icon {

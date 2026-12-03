@@ -17,6 +17,7 @@ use openutau_classic::resampler_manifest::ResamplerManifest;
 pub use classic_renderer::ClassicRenderer;
 pub use exe_resampler::ExeResampler;
 pub use exe_wavtool::{ExeWavtool, UnixWavtool};
+pub use process::DEBUG_SWITCH;
 pub use resampler_item::ResamplerItem;
 pub use sharp_wavtool::SharpWavtool;
 pub use tools::ToolsManager;

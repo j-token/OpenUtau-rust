@@ -92,6 +92,10 @@ pub struct UTrack {
     pub voice_color2_exp: Option<UExpressionDescriptor>,
     #[serde(skip)]
     pub exp_table: Arc<ExpressionTable>,
+    /// Whether `URenderSettings.Validate` has given the track its runtime renderer. A new
+    /// project is loaded without validation, so its tracks show no renderer until then.
+    #[serde(skip)]
+    pub render_settings_validated: bool,
 }
 
 impl std::fmt::Debug for UTrack {
@@ -126,6 +130,7 @@ impl Default for UTrack {
             voice_color_exp: None,
             voice_color2_exp: None,
             exp_table: Arc::new(ExpressionTable::default()),
+            render_settings_validated: false,
         }
     }
 }

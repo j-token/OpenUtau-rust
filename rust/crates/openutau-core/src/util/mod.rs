@@ -4,8 +4,50 @@ pub mod path_manager;
 pub mod pre_render_hold;
 pub mod preferences;
 pub mod time_axis;
+pub mod yaml_bool;
 
 pub use time_axis::TimeAxis;
+
+use std::borrow::Cow;
+use std::path::Path;
+
+/// Serializer output with .NET's `Environment.NewLine` breaks, as YamlDotNet and System.Text.Json
+/// write them. Line breaks inside values are escaped by both formats, so every `\n` is one.
+pub fn with_platform_newlines(text: &str) -> Cow<'_, str> {
+    if cfg!(windows) {
+        Cow::Owned(text.replace('\n', "\r\n"))
+    } else {
+        Cow::Borrowed(text)
+    }
+}
+
+/// What `File.WriteAllText(path, text, Encoding.UTF8)` writes for serializer output: a byte order
+/// mark, then the text with platform line breaks.
+pub fn write_utf8_with_bom(path: &Path, text: &str) -> std::io::Result<()> {
+    let text = with_platform_newlines(text);
+    let mut bytes = Vec::with_capacity(3 + text.len());
+    bytes.extend_from_slice(b"\xEF\xBB\xBF");
+    bytes.extend_from_slice(text.as_bytes());
+    std::fs::write(path, bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_file_written_like_dotnet_starts_with_a_byte_order_mark_and_uses_platform_line_breaks() {
+        let dir = std::env::temp_dir().join(format!("ou-util-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("out.yaml");
+
+        write_utf8_with_bom(&path, "a: 1\nb: 2\n").unwrap();
+
+        let expected: &[u8] = if cfg!(windows) { b"\xEF\xBB\xBFa: 1\r\nb: 2\r\n" } else { b"\xEF\xBB\xBFa: 1\nb: 2\n" };
+        assert_eq!(std::fs::read(&path).unwrap(), expected);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
 
 const WINDOWS_TO_UNIX_EPOCH_100NS: i64 = 116_444_736_000_000_000;
 

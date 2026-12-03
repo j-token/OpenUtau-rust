@@ -4,17 +4,20 @@
 //! The oto view's single-key shortcuts set the selected oto's timing at the pointer (1-5),
 //! zoom and pan the view (W, S, A, D, F) and step through the otos (Q, E).
 
+use std::collections::BTreeSet;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
-    canvas, deferred, div, img, point, prelude::*, px, svg, App, Bounds, Context, ElementInputHandler, EntityInputHandler,
+    canvas, deferred, div, img, point, prelude::*, px, svg, App, Bounds, Context, Div, ElementInputHandler, EntityInputHandler,
     FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels, Point,
     ScrollHandle, ScrollStrategy, ScrollWheelEvent, SharedString, StyledImage, Task, UTF16Selection,
     UniformListScrollHandle, Window,
 };
+use futures::channel::mpsc;
+use futures::StreamExt;
 use openutau_classic::error_checker::VoicebankErrorChecker;
 use openutau_classic::{ClassicSinger, SingerManager, VoicebankConfig};
 use openutau_core::api::phonemizer::all_factories;
@@ -22,13 +25,17 @@ use openutau_core::ustx::{localized_name, SingerRef, UOto, USingerType, USubbank
 use openutau_core::util::preferences;
 use openutau_doc::Notification;
 
-use super::message_box::{self, MessageBoxButtons};
+use super::message_box::{self, MessageBoxButtons, MessageBoxResult};
 use super::oto_plot::{self, OtoPlot, OtoTiming, Wave};
 use super::text_box::{TextBox, TextBoxKey};
 use super::type_in::{self, TypeInOptions};
-use super::widgets::{button, combo_box, combo_drop_down, label, row_label, BoundsCell, Look, CONTROL_HEIGHT, FONT_SIZE};
+use super::yaml_editor::{self, YamlEditor};
+use super::drop_down::{self, DropDown};
+use super::frq_regen::{self, FrqMethod};
+use super::widgets::{button, combo_box, label, row_label, BoundsCell, ClickHandler, Look, CONTROL_HEIGHT, FONT_SIZE};
 use super::{data_grid, DialogOptions, Placement};
 use crate::icons;
+use crate::theme::UiFont;
 use crate::views::menus::{popup_layout, render_popup, MenuEntry, MenuItem, PopupKind, PopupStyle};
 
 const WIDTH: f32 = 1050.0;
@@ -86,6 +93,8 @@ const SINGER_TYPES: [&str; 4] = ["utau", "enunu", "diffsinger", "voicevox"];
 
 pub type Notify = Rc<dyn Fn(Notification, &mut App)>;
 pub type PlayFile = Rc<dyn Fn(String, &mut App)>;
+/// The open project's file when it is saved.
+pub type SavedProjectFile = Rc<dyn Fn(&App) -> Option<String>>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Tab {
@@ -98,7 +107,14 @@ enum Tab {
 enum Input {
     SingerSearch,
     AliasSearch,
+    /// The text box of the oto cell being edited.
+    OtoCell,
+    /// The code of the YAML tab with this index in `yaml`.
+    Yaml(usize),
 }
+
+/// The oto grid's columns that edit: offset, consonant, cutoff, preutter and overlap.
+const EDITABLE_OTO_COLUMNS: Range<usize> = 7..12;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SingerMenuItem {
@@ -140,7 +156,22 @@ pub struct SingersDialog {
     input: Option<Input>,
     otos: Vec<Arc<UOto>>,
     displayed: Vec<Arc<UOto>>,
+    /// The current row, whose sample the plot draws; always one of `selected_rows`.
     selected: Option<usize>,
+    /// The rows of the original's `SelectionMode="Extended"` grid: control-click toggles a row,
+    /// shift-click selects from `selection_anchor`.
+    selected_rows: BTreeSet<usize>,
+    selection_anchor: usize,
+    /// The column of the oto grid's current cell, in the selected row. The grid has none until
+    /// it is clicked.
+    oto_column: Option<usize>,
+    /// Whether the oto grid took the keyboard focus with a click; the current cell is outlined
+    /// only while it keeps it.
+    oto_grid_focused: bool,
+    /// The row and column of the oto cell being edited in `oto_cell_box`.
+    oto_edit: Option<(usize, usize)>,
+    oto_cell_box: TextBox,
+    oto_grid_probe: BoundsCell,
     oto_widths: Option<Vec<f32>>,
     subbanks: Vec<Arc<USubbank>>,
     subbank_widths: Option<Vec<f32>>,
@@ -148,7 +179,8 @@ pub struct SingersDialog {
     avatar: Option<Arc<gpui::Image>>,
     has_character_yaml: bool,
     has_ds_config: bool,
-    yaml_texts: [String; 2],
+    /// The editors of character.yaml and dsconfig.yaml.
+    yaml: [YamlEditor; 2],
     plot: OtoPlot,
     tab: Tab,
     popup: Option<Popup>,
@@ -160,11 +192,32 @@ pub struct SingersDialog {
     plot_load: Option<Task<()>>,
     notify: Notify,
     play_file: PlayFile,
+    saved_project_file: SavedProjectFile,
 }
 
-pub fn open(owner: &Window, cx: &mut App, look: Look, notify: Notify, play_file: PlayFile) {
+thread_local! {
+    static OPEN_DIALOG: std::cell::Cell<Option<gpui::WindowHandle<SingersDialog>>> = const { std::cell::Cell::new(None) };
+}
+
+/// `OpenSingersWindowAsync` and `ShowToolWindow`: a window of its own that leaves the main
+/// window usable, brought to the front instead of opened again while it is open.
+pub fn open(
+    opener: &Window,
+    cx: &mut App,
+    look: Look,
+    initial_singer: Option<SingerRef>,
+    notify: Notify,
+    play_file: PlayFile,
+    saved_project_file: SavedProjectFile,
+) {
+    if let Some(open_dialog) = OPEN_DIALOG.get() {
+        let shown = open_dialog.update(cx, |_, window, _| super::modal::bring_to_front(super::modal::native_handle(window)));
+        if shown.is_ok() {
+            return;
+        }
+    }
     let options = DialogOptions { title: look.get("singers.caption"), size: (WIDTH, HEIGHT), resizable: true, placement: Placement::CenterScreen };
-    super::open_dialog(owner, cx, options, move |window, cx| {
+    let handle = super::open_unowned(opener, cx, options, move |window, cx| {
         let focus = cx.focus_handle();
         window.focus(&focus);
         let mut dialog = SingersDialog {
@@ -178,6 +231,13 @@ pub fn open(owner: &Window, cx: &mut App, look: Look, notify: Notify, play_file:
             otos: Vec::new(),
             displayed: Vec::new(),
             selected: None,
+            selected_rows: BTreeSet::new(),
+            selection_anchor: 0,
+            oto_column: None,
+            oto_grid_focused: false,
+            oto_edit: None,
+            oto_cell_box: TextBox::default(),
+            oto_grid_probe: BoundsCell::default(),
             oto_widths: None,
             subbanks: Vec::new(),
             subbank_widths: None,
@@ -185,7 +245,7 @@ pub fn open(owner: &Window, cx: &mut App, look: Look, notify: Notify, play_file:
             avatar: None,
             has_character_yaml: false,
             has_ds_config: false,
-            yaml_texts: [String::new(), String::new()],
+            yaml: Default::default(),
             plot: OtoPlot::default(),
             tab: Tab::Oto,
             popup: None,
@@ -197,12 +257,31 @@ pub fn open(owner: &Window, cx: &mut App, look: Look, notify: Notify, play_file:
             plot_load: None,
             notify,
             play_file,
+            saved_project_file,
         };
-        if let Some(first) = dialog.singers.first().cloned() {
-            dialog.select_singer(first, window, cx);
+        if let Some(singer) = initial_singer.or_else(|| dialog.singers.first().cloned()) {
+            dialog.select_singer(singer, window, cx);
         }
+        // `SelectedIndex` starts at 0, so the first rows the window shows come selected, without
+        // the selection event that draws the oto, so the plot stays empty.
+        dialog.select_only((!dialog.displayed.is_empty()).then_some(0));
         dialog
     });
+    OPEN_DIALOG.set(handle);
+    // Replaces the closing handler `open_dialog` set, to keep the dialog open while a YAML file
+    // has unsaved changes.
+    if let Some(handle) = handle {
+        let _ = handle.update(cx, |_, window, cx| {
+            let entity = cx.entity().downgrade();
+            window.on_window_should_close(cx, move |window, cx| {
+                let stays_open = entity.update(cx, |this, cx| this.confirm_close(window, cx)).unwrap_or(false);
+                if !stays_open {
+                    super::modal::release_owner(super::modal::native_handle(window));
+                }
+                !stays_open
+            });
+        });
+    }
 }
 
 /// `SingerManager.Inst.SingerGroups.Values.SelectMany(l => l)`, the groups in type order.
@@ -264,6 +343,40 @@ fn search_terms(singer: &SingerRef) -> Vec<String> {
 fn matches_search(singer: &SingerRef, query: &str) -> bool {
     let query = fold_for_search(query.trim());
     query.is_empty() || search_terms(singer).iter().any(|term| fold_for_search(term).contains(&query))
+}
+
+/// `SingersDialog.ShowSearchTermsDialog` finished by `SingersViewModel.SetSearchTerms`: OK
+/// writes the terms to character.yaml, reloads the singer and runs `on_saved`; a failure to
+/// write is shown instead.
+pub fn show_search_terms_dialog(
+    owner: &Window,
+    cx: &mut App,
+    look: Look,
+    singer: SingerRef,
+    on_saved: impl FnOnce(&mut Window, &mut App) + 'static,
+) {
+    let title = format!("{}: {}", look.get("tracks.searchterms"), display_name(&singer));
+    let text = singer.search_terms().join(", ");
+    let options = TypeInOptions { title: &title, text: &text, prompt: Some(look.get("tracks.searchterms.prompt")), height: None };
+    type_in::open(
+        owner,
+        cx,
+        look,
+        options,
+        Box::new(move |text, window, cx| {
+            let terms = split_search_terms(&text);
+            match SingersDialog::write_config(&singer, |config| config.search_terms = (!terms.is_empty()).then_some(terms)) {
+                Ok(()) => {
+                    singer.reload();
+                    on_saved(window, cx);
+                }
+                Err(e) => {
+                    log::error!("{e:#}");
+                    message_box::show_error(window, cx, look, &e, look.get("errors.failed.savesingerconfig"));
+                }
+            }
+        }),
+    );
 }
 
 /// `SingersViewModel.SplitSearchTerms`: separated by commas, including CJK ones, or semicolons.
@@ -425,6 +538,14 @@ impl SingersDialog {
 
     /// The `Singer` setter: stops playback, clears the oto view and attaches the singer.
     fn select_singer(&mut self, singer: SingerRef, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_oto_edit();
+        self.oto_column = None;
+        let unsaved: Vec<YamlEditor> = self.yaml.iter_mut().filter(|editor| editor.is_dirty()).map(std::mem::take).collect();
+        if let Some(previous) = self.singer.clone() {
+            for editor in unsaved {
+                self.confirm_leaving_yaml(editor, previous.clone(), window, cx);
+            }
+        }
         self.plot_load = None;
         self.plot.set_wave(None);
         self.plot.f0 = None;
@@ -439,9 +560,8 @@ impl SingersDialog {
         self.subbanks = singer.subbanks();
         self.singer = Some(singer);
         self.search_alias();
-        // The DataGrid of the original selects its first row when the items change, without
-        // the selection event that draws the oto, so the plot stays empty.
-        self.selected = (!self.displayed.is_empty()).then_some(0);
+        // Clearing the original's rows drops the DataGrid's selection.
+        self.select_only(None);
         self.oto_widths = None;
         self.subbank_widths = None;
         self.load_yaml();
@@ -450,19 +570,117 @@ impl SingersDialog {
         cx.notify();
     }
 
+    /// Opens the singer's YAML files, keeping the unsaved changes made to them.
     fn load_yaml(&mut self) {
         let Some(singer) = &self.singer else {
             return;
         };
         let location = PathBuf::from(singer.location());
-        let read = |name: &str| std::fs::read_to_string(location.join(name)).unwrap_or_default();
-        self.yaml_texts = [
-            if self.has_character_yaml { read("character.yaml") } else { String::new() },
-            if self.has_ds_config { read("dsconfig.yaml") } else { String::new() },
+        let files = [
+            (self.has_character_yaml, "character.yaml", yaml_editor::Schema::Character),
+            (self.has_ds_config, "dsconfig.yaml", yaml_editor::Schema::DsConfig),
         ];
+        for (editor, (shown, name, schema)) in self.yaml.iter_mut().zip(files) {
+            let path = location.join(name);
+            if editor.path() == path && editor.is_dirty() {
+                continue;
+            }
+            *editor = if shown { YamlEditor::load(path, schema) } else { YamlEditor::default() };
+        }
+        if matches!(self.input, Some(Input::Yaml(_))) {
+            self.input = None;
+        }
         let hidden = (self.tab == Tab::CharacterYaml && !self.has_character_yaml) || (self.tab == Tab::DsConfig && !self.has_ds_config);
         if hidden {
             self.tab = Tab::Oto;
+        }
+    }
+
+    /// `ConfirmClose(canStay: false)` for a file of the singer being left: saves it if asked, or
+    /// tells that its changes are lost when it has errors.
+    fn confirm_leaving_yaml(&mut self, mut editor: YamlEditor, singer: SingerRef, window: &Window, cx: &mut Context<Self>) {
+        let look = self.look;
+        editor.revalidate();
+        let caption = look.get("yamleditor.unsaved.caption");
+        if editor.has_errors() {
+            let text = look.get("yamleditor.discarded").replace("{0}", &editor.file_name());
+            message_box::show(window, cx, look, &text, caption, MessageBoxButtons::Ok, None, Box::new(|_, _| {}));
+            return;
+        }
+        let text = look.get("yamleditor.unsaved").replace("{0}", &editor.file_name());
+        let dialog = window.window_handle();
+        let on_result: message_box::OnResult = Box::new(move |result, cx| {
+            if result != MessageBoxResult::Yes {
+                return;
+            }
+            match editor.save() {
+                Ok(_) => singer.reload(),
+                Err(e) => {
+                    let _ = dialog.update(cx, |_, window, cx| message_box::show_error(window, cx, look, &e, ""));
+                }
+            }
+        });
+        message_box::show(window, cx, look, &text, caption, MessageBoxButtons::YesNo, None, on_result);
+    }
+
+    /// `OnClosing`: asks about a YAML file with unsaved changes. Returns whether the dialog
+    /// stays open, which it does until the answer.
+    fn confirm_close(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
+        let Some(index) = self.yaml.iter().position(YamlEditor::is_dirty) else {
+            return false;
+        };
+        self.tab = if index == 0 { Tab::CharacterYaml } else { Tab::DsConfig };
+        cx.notify();
+        let editor = &mut self.yaml[index];
+        editor.revalidate();
+        let has_errors = editor.has_errors();
+        let look = self.look;
+        let (key, buttons) =
+            if has_errors { ("yamleditor.unsaved.errors", MessageBoxButtons::YesNo) } else { ("yamleditor.unsaved", MessageBoxButtons::YesNoCancel) };
+        let text = look.get(key).replace("{0}", &editor.file_name());
+        let entity = cx.entity().downgrade();
+        let dialog = window.window_handle();
+        let on_result: message_box::OnResult = Box::new(move |result, cx| {
+            let _ = dialog.update(cx, |_, window, cx| {
+                let close = entity
+                    .update(cx, |this, cx| {
+                        let answered = match (result, has_errors) {
+                            (MessageBoxResult::Yes, true) | (MessageBoxResult::No, false) => {
+                                this.yaml[index].revert();
+                                true
+                            }
+                            (MessageBoxResult::Yes, false) => this.save_yaml(index, window, cx),
+                            _ => false,
+                        };
+                        answered && !this.confirm_close(window, cx)
+                    })
+                    .unwrap_or(false);
+                if close {
+                    super::close(window);
+                }
+            });
+        });
+        message_box::show(window, cx, look, &text, look.get("yamleditor.unsaved.caption"), buttons, None, on_result);
+        true
+    }
+
+    /// `YamlEditor.Save` with `onSaved`. Returns whether the file was written.
+    fn save_yaml(&mut self, index: usize, window: &Window, cx: &mut Context<Self>) -> bool {
+        match self.yaml[index].save() {
+            Ok(true) => {
+                self.refresh_singer(cx);
+                true
+            }
+            Ok(false) => {
+                self.tab = if index == 0 { Tab::CharacterYaml } else { Tab::DsConfig };
+                self.input = Some(Input::Yaml(index));
+                false
+            }
+            Err(e) => {
+                log::error!("Failed to save {}: {e:#}", self.yaml[index].path().display());
+                message_box::show_error(window, cx, self.look, &e, "");
+                false
+            }
         }
     }
 
@@ -481,6 +699,7 @@ impl SingersDialog {
         let Some(singer) = self.singer.clone() else {
             return;
         };
+        self.cancel_oto_edit();
         let index = self.selected;
         singer.reload();
         self.avatar = singer.avatar_data().and_then(|bytes| avatar_image(&bytes));
@@ -491,9 +710,21 @@ impl SingersDialog {
         self.subbank_widths = None;
         (self.notify)(Notification::SingersRefreshed { singer: Some(singer.clone()) }, cx);
         (self.notify)(Notification::OtoChanged { external: false }, cx);
-        self.selected = if self.displayed.is_empty() { None } else { Some(index.unwrap_or(0).min(self.displayed.len() - 1)) };
+        self.select_only(if self.displayed.is_empty() { None } else { Some(index.unwrap_or(0).min(self.displayed.len() - 1)) });
         self.draw_selected_oto(cx);
         cx.notify();
+    }
+
+    /// `OnEditSubbanksButton`.
+    fn edit_subbanks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(singer) = self.singer.clone() else {
+            return;
+        };
+        let entity = cx.entity().downgrade();
+        let on_saved: super::edit_subbanks::OnSaved = Rc::new(move |_, cx| {
+            let _ = entity.update(cx, |this, cx| this.refresh_singer(cx));
+        });
+        super::edit_subbanks::open(window, cx, self.look, singer, self.notify.clone(), on_saved);
     }
 
     /// `SingersViewModel.Refresh`: searches the singer folders again and keeps the singer.
@@ -514,8 +745,32 @@ impl SingersDialog {
         if index >= self.displayed.len() {
             return;
         }
-        self.selected = Some(index);
+        self.select_only(Some(index));
         self.oto_scroll.scroll_to_item(index, ScrollStrategy::Top);
+        self.draw_selected_oto(cx);
+        cx.notify();
+    }
+
+    fn select_only(&mut self, row: Option<usize>) {
+        self.selected = row;
+        self.selected_rows = row.into_iter().collect();
+        self.selection_anchor = row.unwrap_or(0);
+    }
+
+    /// A left click with modifiers on the oto grid, as `DataGrid` handles it in extended mode.
+    fn extend_oto_selection(&mut self, row: usize, modifiers: gpui::Modifiers, cx: &mut Context<Self>) {
+        if modifiers.shift {
+            let (start, end) = (self.selection_anchor.min(row), self.selection_anchor.max(row));
+            self.selected_rows = (start..=end).collect();
+            self.selected = Some(row);
+        } else if self.selected_rows.remove(&row) {
+            self.selection_anchor = row;
+            self.selected = self.selected_rows.first().copied();
+        } else {
+            self.selected_rows.insert(row);
+            self.selection_anchor = row;
+            self.selected = Some(row);
+        }
         self.draw_selected_oto(cx);
         cx.notify();
     }
@@ -532,18 +787,23 @@ impl SingersDialog {
         if !Path::new(&oto.file).is_file() {
             return;
         }
-        if self.plot.wave().is_some_and(|w| w.path == oto.file) {
-            return;
-        }
+        // Like `LoadWav`, the shown sample and its zoom are kept, but the pitch is read again.
+        let keeps_shown_wave = self.plot.wave().is_some_and(|w| w.path == oto.file);
         let file = oto.file.clone();
         let load = cx.background_spawn(async move {
-            let wave = Wave::load(&file).map_err(|e| log::error!("Failed to load wav: {file} {e:#}")).ok();
+            let wave = if keeps_shown_wave {
+                None
+            } else {
+                Wave::load(&file).map_err(|e| log::error!("Failed to load wav: {file} {e:#}")).ok()
+            };
             (wave, oto_plot::load_f0(&file))
         });
         self.plot_load = Some(cx.spawn(async move |this, cx| {
             let (wave, f0) = load.await;
             let _ = this.update(cx, |this, cx| {
-                this.plot.set_wave(wave.map(Arc::new));
+                if !keeps_shown_wave {
+                    this.plot.set_wave(wave.map(Arc::new));
+                }
                 this.plot.f0 = f0;
                 cx.notify();
             });
@@ -563,18 +823,90 @@ impl SingersDialog {
         if set_timing(&mut edited, key, value, total_ms).is_none() {
             return;
         }
+        self.replace_oto(&target, edited, cx);
+    }
+
+    /// A click on the grid: a second click on the current cell of a timing column edits it, as
+    /// the original's `DataGrid` does.
+    fn click_oto_cell(&mut self, row: usize, column: usize, x: f32, window: &Window, cx: &mut Context<Self>) {
+        if self.oto_edit == Some((row, column)) {
+            self.oto_cell_box.click(x, window, &self.look);
+            return;
+        }
+        self.commit_oto_edit(cx);
+        let was_current = self.selected == Some(row) && self.oto_column == Some(column);
+        self.oto_column = Some(column);
+        if !was_current {
+            self.select_oto(row, cx);
+        } else if EDITABLE_OTO_COLUMNS.contains(&column) {
+            self.begin_oto_edit(row, column, Some(x), window);
+        }
+    }
+
+    fn begin_oto_edit(&mut self, row: usize, column: usize, x: Option<f32>, window: &Window) {
+        let Some(oto) = self.displayed.get(row) else {
+            return;
+        };
+        let Some(text) = oto_cells(oto).into_iter().nth(column) else {
+            return;
+        };
+        self.blur_inputs();
+        let mut text_box = TextBox::new(&text);
+        text_box.focused = true;
+        match x {
+            Some(x) => text_box.click(x, window, &self.look),
+            None => text_box.select_all(),
+        }
+        self.oto_cell_box = text_box;
+        self.oto_edit = Some((row, column));
+        self.input = Some(Input::OtoCell);
+    }
+
+    /// Ends a cell edit. Text that is not a number leaves the value as it was, as the
+    /// original's binding rejects it.
+    fn commit_oto_edit(&mut self, cx: &mut Context<Self>) {
+        let Some((row, column)) = self.oto_edit.take() else {
+            return;
+        };
+        self.input = None;
+        let Some(target) = self.displayed.get(row).cloned() else {
+            return;
+        };
+        let Ok(value) = self.oto_cell_box.text.trim().parse::<f64>() else {
+            return;
+        };
+        let mut edited = (*target).clone();
+        match column {
+            7 => edited.set_offset(value),
+            8 => edited.set_consonant(value),
+            9 => edited.set_cutoff(value),
+            10 => edited.set_preutter(value),
+            11 => edited.set_overlap(value),
+            _ => return,
+        }
+        self.replace_oto(&target, edited, cx);
+        self.draw_selected_oto(cx);
+    }
+
+    fn cancel_oto_edit(&mut self) {
+        if self.oto_edit.take().is_some() {
+            self.input = None;
+        }
+    }
+
+    fn replace_oto(&mut self, target: &Arc<UOto>, edited: UOto, cx: &mut Context<Self>) {
         let Some(singer) = self.singer.clone() else {
             return;
         };
         let replaced = match self.classic_singer() {
-            Some(classic) => classic.update_oto(&target, |oto| *oto = edited),
+            Some(classic) => classic.update_oto(target, |oto| *oto = edited),
             None => Some(Arc::new(edited)),
         };
         let Some(replaced) = replaced else {
             return;
         };
         for list in [&mut self.otos, &mut self.displayed] {
-            if let Some(slot) = list.iter_mut().find(|o| Arc::ptr_eq(o, &target)) {
+            if let Some(slot) = list.iter_mut().find(|o| Arc::ptr_eq(o, target)) {
                 *slot = replaced.clone();
             }
         }
@@ -644,7 +976,12 @@ impl SingersDialog {
                 let use_filename = self.classic_singer().and_then(|c| c.use_filename_as_alias()).unwrap_or(false);
                 self.modify_config(window, cx, |config| config.use_filename_as_alias = Some(!use_filename));
             }
-            SingerMenuItem::Publish | SingerMenuItem::Merge => log::warn!("{item:?} opens a dialog that is not ported yet."),
+            SingerMenuItem::Publish => super::singer_publish::open(window, cx, self.look, singer, self.notify.clone()),
+            SingerMenuItem::Merge => {
+                if self.classic_singer().is_some() {
+                    super::merge_voicebank::open(window, cx, self.look, singer, self.notify.clone());
+                }
+            }
             SingerMenuItem::ErrorReport => self.error_report(singer, window, cx),
             SingerMenuItem::Refresh => self.refresh(window, cx),
         }
@@ -692,31 +1029,15 @@ impl SingersDialog {
     }
 
     fn edit_search_terms(&mut self, singer: SingerRef, window: &mut Window, cx: &mut Context<Self>) {
-        let title = format!("{}: {}", self.look.get("tracks.searchterms"), display_name(&singer));
-        let text = singer.search_terms().join(", ");
-        let options = TypeInOptions { title: &title, text: &text, prompt: Some(self.look.get("tracks.searchterms.prompt")), height: None };
         let entity = cx.entity().downgrade();
-        type_in::open(
-            window,
-            cx,
-            self.look,
-            options,
-            Box::new(move |text, window, cx| {
-                let terms = split_search_terms(&text);
-                let _ = entity.update(cx, |this, cx| {
-                    let written = Self::write_config(&singer, |config| config.search_terms = (!terms.is_empty()).then_some(terms));
-                    match written {
-                        Ok(()) => {
-                            singer.reload();
-                            this.load_yaml();
-                            (this.notify)(Notification::SingersRefreshed { singer: Some(singer.clone()) }, cx);
-                            cx.notify();
-                        }
-                        Err(e) => this.report_error(window, cx, e, "errors.failed.savesingerconfig"),
-                    }
-                });
-            }),
-        );
+        let saved = singer.clone();
+        show_search_terms_dialog(window, cx, self.look, singer, move |_, cx| {
+            let _ = entity.update(cx, |this, cx| {
+                this.load_yaml();
+                (this.notify)(Notification::SingersRefreshed { singer: Some(saved) }, cx);
+                cx.notify();
+            });
+        });
     }
 
     /// `SingersViewModel.ErrorReport`: writes errors.txt in the voicebank and shows it.
@@ -766,14 +1087,14 @@ impl SingersDialog {
         let window_handle = window.window_handle();
         let look = self.look;
         cx.spawn(async move |_, cx| {
-            if let Err(e) = task.await {
+            if let Err(e) = crate::views::loading::load_for(window_handle, look, task, cx).await {
                 let _ = window_handle.update(cx, |_, window, cx| message_box::show_error(window, cx, look, &e, ""));
             }
         })
         .detach();
     }
 
-    fn on_oto_menu(&mut self, item: OtoMenuItem, window: &mut Window, cx: &mut Context<Self>) {
+    fn on_oto_menu(&mut self, item: OtoMenuItem, sub_index: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(oto) = self.selected.and_then(|i| self.displayed.get(i)).cloned() else {
             return;
         };
@@ -783,25 +1104,115 @@ impl SingersDialog {
                     self.report_error(window, cx, e.into(), "");
                 }
             }
-            OtoMenuItem::EditInVLabeler => self.open_in_vlabeler(window, cx),
-            OtoMenuItem::EditInSetParam => {
-                if preferences::get().set_param_path.is_empty() {
-                    self.show_error_text(window, cx, "singers.editoto.setsetparampath");
-                } else {
-                    log::warn!("The setParam integration is not ported yet.");
+            OtoMenuItem::EditInVLabeler => self.open_in_vlabeler(Some(oto.clone()), window, cx),
+            OtoMenuItem::EditInSetParam => self.open_in_set_param(&oto, window, cx),
+            OtoMenuItem::RegenFrq => {
+                if let Some(&(_, method)) = sub_index.and_then(|i| FrqMethod::MENU.get(i)) {
+                    let mut files: Vec<String> = Vec::new();
+                    for row in &self.selected_rows {
+                        let Some(file) = self.displayed.get(*row).map(|oto| &oto.file) else { continue };
+                        if !files.contains(file) {
+                            files.push(file.clone());
+                        }
+                    }
+                    self.regenerate_frq(files, method, window, cx);
                 }
             }
-            OtoMenuItem::RegenFrq => log::warn!("Regenerating .frq files is not ported yet."),
         }
     }
 
-    fn open_in_vlabeler(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// `OpenInSetParam`: setParam edits the oto through a one-note UST; the singer reloads once
+    /// setParam exits, as it may have rewritten oto.ini.
+    fn open_in_set_param(&mut self, oto: &UOto, window: &mut Window, cx: &mut Context<Self>) {
+        let set_param = PathBuf::from(preferences::get().set_param_path.clone());
+        if !set_param.is_file() {
+            self.show_error_text(window, cx, "singers.editoto.setsetparampath");
+            return;
+        }
+        let Some(singer) = self.singer.clone() else {
+            return;
+        };
+        let cache_path = openutau_core::util::path_manager::PathManager::inst().cache_path.clone();
+        let temp_file = cache_path.join("temp.tmp");
+        let cache_dir = cache_path.to_string_lossy().into_owned();
+        let project_file = (self.saved_project_file)(cx);
+        let started = openutau_formats::ust::write_for_set_param(project_file.as_deref(), &temp_file, &[(oto.file.clone(), oto.alias.clone())], &cache_dir)
+            .and_then(|()| {
+                let mut command = std::process::Command::new(&set_param);
+                command.arg(&temp_file);
+                if let Some(dir) = set_param.parent() {
+                    command.current_dir(dir);
+                }
+                Ok(command.spawn()?)
+            });
+        match started {
+            Ok(mut process) => cx
+                .background_spawn(async move {
+                    let _ = process.wait();
+                    SingerManager::inst().schedule_reload(singer);
+                })
+                .detach(),
+            Err(e) => self.report_error(window, cx, e, ""),
+        }
+    }
+
+    /// `RegenFrq`: the selected sample's pitch shows again once its .frq is rewritten. More than
+    /// one file shows a message box counting the finished files.
+    fn regenerate_frq(&mut self, files: Vec<String>, method: FrqMethod, window: &mut Window, cx: &mut Context<Self>) {
+        let look = self.look;
+        let total = files.len();
+        let text = look.get("singers.editoto.regenfrq.regenerating");
+        let progress_box = if total > 1 { message_box::show_modal(window, cx, look, text, text, Box::new(|_| {})) } else { None };
+        if progress_box.is_some() {
+            self.oto_grid_focused = false;
+        }
+        let (finished_counts, mut received) = mpsc::unbounded();
+        let task = cx.background_spawn(async move {
+            frq_regen::regenerate(&files, method, |count| {
+                let _ = finished_counts.unbounded_send(count);
+            })
+        });
+        let window_handle = window.window_handle();
+        cx.spawn(async move |this, cx| {
+            while let Some(count) = received.next().await {
+                if let Some(progress_box) = &progress_box {
+                    let _ = cx.update(|cx| message_box::set_text(progress_box, &format!("{text}\n{count} / {total}"), cx));
+                }
+            }
+            let result = task.await;
+            if let Some(progress_box) = &progress_box {
+                let _ = cx.update(|cx| message_box::close(progress_box, cx));
+            }
+            let _ = window_handle.update(cx, |_, window, cx| match result {
+                Err(e) => message_box::show_error(window, cx, look, &e, ""),
+                Ok(()) => {
+                    let _ = this.update(cx, |this, cx| this.draw_selected_oto(cx));
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// `OpenInVLabeler`: the button opens the singer, the oto menu also goes to the oto.
+    fn open_in_vlabeler(&mut self, oto: Option<Arc<UOto>>, window: &mut Window, cx: &mut Context<Self>) {
         let path = preferences::get().v_labeler_path.clone();
         if path.is_empty() || !Path::new(&path).exists() {
             self.show_error_text(window, cx, "singers.editoto.setvlabelerpath");
-        } else {
-            log::warn!("The vLabeler integration is not ported yet.");
+            return;
         }
+        let Some(singer) = self.singer.clone() else {
+            return;
+        };
+        let task = cx.background_spawn(async move { crate::vlabeler::goto_oto(&singer, oto.as_deref()) });
+        let window_handle = window.window_handle();
+        let look = self.look;
+        cx.spawn(async move |_, cx| {
+            if let Err(e) = task.await {
+                log::error!("{e:#}");
+                let _ = window_handle.update(cx, |_, window, cx| message_box::show_error(window, cx, look, &e, ""));
+            }
+        })
+        .detach();
     }
 
     fn show_error_text(&self, window: &mut Window, cx: &mut App, key: &'static str) {
@@ -864,6 +1275,15 @@ impl SingersDialog {
             cx.notify();
             return;
         }
+        let editable_column = self.oto_column.filter(|column| EDITABLE_OTO_COLUMNS.contains(column));
+        if let (Tab::Oto, "f2", Some(column)) = (self.tab, key, editable_column) {
+            if let Some(row) = self.selected {
+                self.begin_oto_edit(row, column, None, window);
+                cx.stop_propagation();
+                cx.notify();
+            }
+            return;
+        }
         if self.tab != Tab::Oto || self.plot.wave().is_none() || event.keystroke.modifiers.modified() {
             return;
         }
@@ -885,6 +1305,24 @@ impl SingersDialog {
     fn on_text_key(&mut self, input: Input, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
         match (input, key) {
+            (Input::OtoCell, "enter") => {
+                let next_row = self.oto_edit.map(|(row, _)| row + 1);
+                self.commit_oto_edit(cx);
+                if let Some(row) = next_row.filter(|row| *row < self.displayed.len()) {
+                    self.select_oto(row, cx);
+                }
+            }
+            (Input::OtoCell, "escape") => self.cancel_oto_edit(),
+            (Input::Yaml(index), _) => {
+                let modifiers = event.keystroke.modifiers;
+                if key == "s" && (modifiers.control || modifiers.platform) {
+                    if self.yaml[index].is_dirty() {
+                        self.save_yaml(index, window, cx);
+                    }
+                } else if self.yaml[index].key(event, cx) == TextBoxKey::Ignored {
+                    return;
+                }
+            }
             (Input::SingerSearch, "enter") => {
                 let query = self.singer_search.text.clone();
                 if let Some(first) = self.singers.iter().find(|s| matches_search(s, &query)).cloned() {
@@ -914,13 +1352,19 @@ impl SingersDialog {
         match input {
             Input::SingerSearch => &mut self.singer_search,
             Input::AliasSearch => &mut self.alias_search,
+            Input::OtoCell => &mut self.oto_cell_box,
+            Input::Yaml(index) => &mut self.yaml[index].buffer,
         }
     }
 
     fn on_text_edited(&mut self, input: Input) {
-        if input == Input::AliasSearch {
-            self.search_alias();
-            self.selected = None;
+        match input {
+            Input::AliasSearch => {
+                self.search_alias();
+                self.select_only(None);
+            }
+            Input::Yaml(index) => self.yaml[index].revalidate(),
+            Input::SingerSearch | Input::OtoCell => {}
         }
     }
 
@@ -933,6 +1377,11 @@ impl SingersDialog {
 
     fn blur_inputs(&mut self) {
         self.input = None;
+        self.oto_edit = None;
+        for editor in &mut self.yaml {
+            editor.buffer.focused = false;
+            editor.close_completion();
+        }
         self.singer_search.focused = false;
         self.alias_search.focused = false;
     }
@@ -975,6 +1424,8 @@ impl EntityInputHandler for SingersDialog {
         match self.input? {
             Input::SingerSearch => self.singer_search.marked_range_utf16(),
             Input::AliasSearch => self.alias_search.marked_range_utf16(),
+            Input::OtoCell => self.oto_cell_box.marked_range_utf16(),
+            Input::Yaml(index) => self.yaml[index].buffer.marked_range_utf16(),
         }
     }
 
@@ -990,7 +1441,10 @@ impl EntityInputHandler for SingersDialog {
             return;
         };
         self.text_box_mut(input).replace_text_in_range(range, text);
-        self.on_text_edited(input);
+        match input {
+            Input::Yaml(index) => self.yaml[index].text_entered(text),
+            _ => self.on_text_edited(input),
+        }
         cx.notify();
     }
 
@@ -1011,6 +1465,9 @@ impl EntityInputHandler for SingersDialog {
     }
 
     fn bounds_for_range(&mut self, range: Range<usize>, element: Bounds<Pixels>, window: &mut Window, _: &mut Context<Self>) -> Option<Bounds<Pixels>> {
+        if let Some(Input::Yaml(index)) = self.input {
+            return self.yaml[index].caret_bounds(window);
+        }
         let look = self.look;
         Some(self.active_text_box()?.bounds_for_range_utf16(range, element, window, &look))
     }
@@ -1025,10 +1482,14 @@ impl SingersDialog {
         let text_box = match input {
             Input::SingerSearch => &self.singer_search,
             Input::AliasSearch => &self.alias_search,
+            Input::OtoCell => &self.oto_cell_box,
+            Input::Yaml(index) => &self.yaml[index].buffer,
         };
         let id = match input {
             Input::SingerSearch => "singer-search",
             Input::AliasSearch => "alias-search",
+            Input::OtoCell => "oto-cell",
+            Input::Yaml(_) => "yaml-code",
         };
         let mut element = div()
             .id(id)
@@ -1061,7 +1522,17 @@ impl SingersDialog {
         match input {
             Input::SingerSearch => TOP_LEFT_INSET,
             Input::AliasSearch => 10.0 + LOCATION_WIDTH + BUTTON_SPACING + GEAR_BUTTON_WIDTH + BUTTON_SPACING,
+            Input::OtoCell => self.oto_edit.map_or(0.0, |(_, column)| self.oto_cell_left(column)),
+            Input::Yaml(_) => 0.0,
         }
+    }
+
+    fn oto_cell_left(&self, column: usize) -> f32 {
+        const GRID_BORDER: f32 = 1.0;
+        let grid_left = self.oto_grid_probe.get().map_or(0.0, |bounds| f32::from(bounds.origin.x)) + GRID_BORDER;
+        let scrolled = f32::from(self.oto_scroll.0.borrow().base_handle.offset().x);
+        let widths = self.oto_widths.as_deref().unwrap_or_default();
+        grid_left + scrolled + widths.iter().take(column).sum::<f32>()
     }
 
     fn render_top(&mut self, left_width: f32, right_width: f32, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1186,7 +1657,7 @@ impl SingersDialog {
                     look.get("singers.editoto.editinvlabeler"),
                     true,
                     &look,
-                    Box::new(cx.listener(|this, _, window, cx| this.open_in_vlabeler(window, cx))),
+                    Box::new(cx.listener(|this, _, window, cx| this.open_in_vlabeler(None, window, cx))),
                 ));
             top = top.child(oto_buttons);
         }
@@ -1202,7 +1673,7 @@ impl SingersDialog {
                 look.get("singers.subbanks.edit"),
                 has_singer,
                 &look,
-                Box::new(|_, _, _| log::warn!("EditSubbanksDialog is not ported yet.")),
+                Box::new(cx.listener(|this, _, window, cx| this.edit_subbanks(window, cx))),
             ));
         top.child(edit_subbanks)
     }
@@ -1270,11 +1741,12 @@ impl SingersDialog {
         let look = self.look;
         let theme = look.theme;
         let mut tabs = vec![(Tab::Oto, look.get("singers.oto").to_string())];
+        let yaml_header = |editor: &YamlEditor| if editor.is_dirty() { format!("{} *", editor.file_name()) } else { editor.file_name() };
         if self.has_character_yaml {
-            tabs.push((Tab::CharacterYaml, "character.yaml".to_string()));
+            tabs.push((Tab::CharacterYaml, yaml_header(&self.yaml[0])));
         }
         if self.has_ds_config {
-            tabs.push((Tab::DsConfig, "dsconfig.yaml".to_string()));
+            tabs.push((Tab::DsConfig, yaml_header(&self.yaml[1])));
         }
         let mut strip = div().flex_none().flex().h(px(TAB_HEIGHT));
         for (tab, header) in tabs {
@@ -1298,27 +1770,91 @@ impl SingersDialog {
         }
         let content = match self.tab {
             Tab::Oto => self.render_oto_tab(window, cx).into_any_element(),
-            Tab::CharacterYaml => self.render_yaml(0).into_any_element(),
-            Tab::DsConfig => self.render_yaml(1).into_any_element(),
+            Tab::CharacterYaml => self.render_yaml(0, window, cx).into_any_element(),
+            Tab::DsConfig => self.render_yaml(1, window, cx).into_any_element(),
         };
         div().flex_1().min_h_0().mx(px(10.0)).mb(px(10.0)).flex().flex_col().child(strip).child(content)
     }
 
-    fn render_yaml(&self, index: usize) -> impl IntoElement {
-        let theme = self.look.theme;
+    fn render_yaml(&self, index: usize, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let look = self.look;
+        let editor = &self.yaml[index];
+        let mut code = editor
+            .render_code(window, &look)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.popup = None;
+                    this.commit_oto_edit(cx);
+                    this.blur_inputs();
+                    this.input = Some(Input::Yaml(index));
+                    this.yaml[index].click(event.position, event.modifiers.shift, window);
+                    cx.notify();
+                }),
+            )
+            .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, window, cx| {
+                if event.pressed_button == Some(MouseButton::Left) && this.input == Some(Input::Yaml(index)) {
+                    this.yaml[index].click(event.position, true, window);
+                    cx.notify();
+                }
+            }));
+        if self.input == Some(Input::Yaml(index)) {
+            let entity = cx.entity();
+            let focus = self.focus.clone();
+            code = code.child(
+                canvas(|_, _, _| {}, move |bounds, _, window, cx| window.handle_input(&focus, ElementInputHandler::new(bounds, entity), cx))
+                    .absolute()
+                    .size_full(),
+            );
+            code = code.children(editor.render_completion(window, &look, |row| {
+                Box::new(cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.yaml[index].click_suggestion(row, event.click_count >= 2);
+                    cx.notify();
+                }))
+            }));
+        }
+
+        let revert: ClickHandler = Box::new(cx.listener(move |this, _, _, cx| {
+            this.yaml[index].revert();
+            cx.notify();
+        }));
+        let save: ClickHandler = Box::new(cx.listener(move |this, _, window, cx| {
+            this.save_yaml(index, window, cx);
+            cx.notify();
+        }));
+        let status = div()
+            .flex_1()
+            .min_w_0()
+            .h(px(CONTROL_HEIGHT))
+            .flex()
+            .items_center()
+            .overflow_hidden()
+            .child(label(editor.status_text(&look), FONT_SIZE, look.theme.foreground));
+        let buttons = div()
+            .flex_none()
+            .flex()
+            .child(div().mx(px(4.0)).child(button(format!("yaml-revert-{index}"), look.get("yamleditor.revert"), editor.is_dirty(), &look, revert).min_w(px(yaml_editor::BUTTON_MIN_WIDTH))))
+            .child(div().ml(px(4.0)).child(button(format!("yaml-save-{index}"), look.get("yamleditor.save"), editor.can_save(), &look, save).min_w(px(yaml_editor::BUTTON_MIN_WIDTH))));
+
         div()
-            .id(("yaml", index))
             .flex_1()
             .min_h_0()
             .mt(px(TAB_CONTENT_GAP))
-            .overflow_y_scroll()
-            .border_1()
-            .border_color(self.look.border())
-            .p(px(4.0))
-            .font_family("Consolas")
-            .text_size(px(FONT_SIZE))
-            .text_color(theme.foreground)
-            .child(self.yaml_texts[index].clone())
+            .flex()
+            .flex_col()
+            .child(code)
+            .children(editor.render_problems(&look, |problem| {
+                Box::new(cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.blur_inputs();
+                    this.input = Some(Input::Yaml(index));
+                    this.yaml[index].select_problem(problem);
+                    cx.notify();
+                }))
+            }))
+            .child(div().flex_none().mt(px(6.0)).flex().items_center().child(status).child(buttons))
     }
 
     fn render_oto_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1329,41 +1865,43 @@ impl SingersDialog {
             self.oto_widths = Some(data_grid::auto_widths(window, &look, &headers, &rows));
         }
         let widths = self.oto_widths.clone().unwrap_or_default();
-        let selected = self.selected;
         let selected_background = data_grid::selected_background(&look, true);
+        let selected_hover = data_grid::selected_hover_background(&look);
         let hover = data_grid::hover_background(&look);
         let row_widths = widths.clone();
         let list = gpui::uniform_list(
             "oto-rows",
             self.displayed.len(),
-            cx.processor(move |this, range: Range<usize>, _, cx| {
+            cx.processor(move |this, range: Range<usize>, window, cx| {
                 range
                     .map(|index| {
                         let oto = this.displayed[index].clone();
                         let row = div()
                             .id(("oto-row", index))
-                            .child(data_grid::cells(oto_cells(&oto), &row_widths, OTO_ROW_HEIGHT, &this.look))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _: &MouseDownEvent, _, cx| {
-                                    this.blur_inputs();
-                                    this.popup = None;
-                                    this.select_oto(index, cx);
-                                }),
-                            )
+                            .child(this.oto_row_cells(index, oto_cells(&oto), &row_widths, window, cx))
                             .on_mouse_down(
                                 MouseButton::Right,
                                 cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                                     if !this.is_classic() {
                                         return;
                                     }
-                                    this.select_oto(index, cx);
+                                    if this.selected_rows.contains(&index) {
+                                        this.selected = Some(index);
+                                        this.draw_selected_oto(cx);
+                                    } else {
+                                        this.select_oto(index, cx);
+                                    }
                                     this.popup = Some(Popup::OtoMenu { origin: event.position, highlighted: None });
                                     cx.notify();
                                 }),
                             );
-                        if selected == Some(index) {
-                            row.bg(selected_background)
+                        let selected = this.selected_rows.contains(&index);
+                        let row = if selected { row.bg(selected_background) } else { row };
+                        // An open popup's light-dismiss overlay keeps the pointer off the rows.
+                        if this.popup.is_some() {
+                            row
+                        } else if selected {
+                            row.hover(move |style| style.bg(selected_hover))
                         } else {
                             row.hover(move |style| style.bg(hover))
                         }
@@ -1371,8 +1909,12 @@ impl SingersDialog {
                     .collect()
             }),
         )
+        .with_horizontal_sizing_behavior(gpui::ListHorizontalSizingBehavior::Unconstrained)
         .track_scroll(self.oto_scroll.clone())
         .flex_1();
+        let rows_scroll = self.oto_scroll.0.borrow().base_handle.clone();
+        // The header scrolls with the rows, from the offset of the last frame.
+        let header = div().overflow_hidden().child(data_grid::header_row(&headers, &widths, &look).ml(rows_scroll.offset().x));
         let grid = div()
             .relative()
             .flex_1()
@@ -1382,7 +1924,8 @@ impl SingersDialog {
             .overflow_hidden()
             .border_1()
             .border_color(data_grid::border_color(&look))
-            .child(data_grid::header_row(&headers, &widths, &look))
+            .child(super::widgets::bounds_probe(self.oto_grid_probe.clone()))
+            .child(header)
             .child(data_grid::header_separator(&look))
             .child(list)
             .child(
@@ -1392,7 +1935,8 @@ impl SingersDialog {
                     .left_0()
                     .right_0()
                     .bottom_0()
-                    .child(super::widgets::scroll_indicator(self.oto_scroll.0.borrow().base_handle.clone())),
+                    .child(super::widgets::scroll_indicator(rows_scroll.clone()))
+                    .child(super::widgets::horizontal_scroll_indicator(rows_scroll)),
             );
 
         div()
@@ -1408,6 +1952,56 @@ impl SingersDialog {
             .child(self.hint_row(&[("Q", "singers.otoview.selectprev"), ("E", "singers.otoview.selectnext"), ("F", "singers.otoview.showall"), ("W", "singers.otoview.zoomin"), ("S", "singers.otoview.zoomout"), ("A", "singers.otoview.moveleft"), ("D", "singers.otoview.moveright")]).relative().child(self.plot_buttons(cx)))
             .child(div().flex_none().h(px(4.0)))
             .child(self.hint_row(&[("1", "oto.edit.offset"), ("2", "oto.edit.overlap"), ("3", "oto.edit.preutter"), ("4", "oto.edit.consonant"), ("5", "oto.edit.cutoff")]))
+    }
+
+    fn oto_row_cells(&self, row: usize, texts: Vec<String>, widths: &[f32], window: &Window, cx: &mut Context<Self>) -> Div {
+        let look = self.look;
+        let grid_has_focus = self.oto_grid_focused && self.popup.is_none() && self.input.is_none();
+        let mut cells = div().flex().h(px(OTO_ROW_HEIGHT));
+        for (column, (text, width)) in texts.into_iter().zip(widths).enumerate() {
+            let mut cell = div()
+                .relative()
+                .flex_none()
+                .w(px(*width))
+                .h(px(OTO_ROW_HEIGHT))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        this.popup = None;
+                        this.oto_grid_focused = true;
+                        if this.input.is_some_and(|input| !matches!(input, Input::OtoCell)) {
+                            this.blur_inputs();
+                        }
+                        if event.modifiers.control || event.modifiers.shift {
+                            this.commit_oto_edit(cx);
+                            this.oto_column = Some(column);
+                            this.extend_oto_selection(row, event.modifiers, cx);
+                            return;
+                        }
+                        let left = this.oto_cell_left(column);
+                        this.click_oto_cell(row, column, f32::from(event.position.x) - left, window, cx);
+                        cx.notify();
+                    }),
+                );
+            let is_editing = self.oto_edit == Some((row, column));
+            cell = if is_editing {
+                let entity = cx.entity();
+                let focus = self.focus.clone();
+                cell.child(self.oto_cell_box.render(window, &look).w_full()).child(
+                    canvas(|_, _, _| {}, move |bounds, _, window, cx| window.handle_input(&focus, ElementInputHandler::new(bounds, entity), cx))
+                        .absolute()
+                        .size_full(),
+                )
+            } else {
+                cell.child(data_grid::cell(text, *width, OTO_ROW_HEIGHT, &look))
+            };
+            if !is_editing && grid_has_focus && self.selected == Some(row) && self.oto_column == Some(column) {
+                cell = cell.child(data_grid::current_cell_border(&look));
+            }
+            cells = cells.child(cell);
+        }
+        cells
     }
 
     fn render_plot(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1563,7 +2157,7 @@ impl SingersDialog {
     fn oto_menu_entries(&self) -> Vec<(MenuEntry, OtoMenuItem)> {
         let look = self.look;
         let item = |key: &'static str| MenuEntry::Item(MenuItem::new(look.get(key).to_string()));
-        let methods = ["HARVEST", "DIO", "pYIN", "CREPE"].into_iter().map(|m| MenuEntry::Item(MenuItem::new(m))).collect();
+        let methods = FrqMethod::MENU.into_iter().map(|(name, _)| MenuEntry::Item(MenuItem::new(name))).collect();
         vec![
             (item("singers.editoto.gotosource"), OtoMenuItem::GotoSource),
             (item("singers.editoto.editinvlabeler"), OtoMenuItem::EditInVLabeler),
@@ -1572,37 +2166,37 @@ impl SingersDialog {
         ]
     }
 
+    fn drop_down(&self, window: &Window, cx: &mut Context<Self>) -> Option<DropDown> {
+        if !matches!(self.popup, Some(Popup::Singers)) {
+            return None;
+        }
+        let bounds = self.combo_probe.get()?;
+        let query = self.singer_search.text.clone();
+        let visible: Vec<usize> = (0..self.singers.len()).filter(|&i| matches_search(&self.singers[i], &query)).collect();
+        let items: Vec<SharedString> = visible.iter().map(|&i| display_name(&self.singers[i]).into()).collect();
+        let selected_id = self.singer.as_ref().map(|s| s.id());
+        let selected = visible.iter().position(|&i| Some(self.singers[i].id()) == selected_id);
+        let entity = cx.entity().downgrade();
+        let on_select: Rc<dyn Fn(usize, &mut Window, &mut App)> = Rc::new(move |index, window, cx| {
+            let Some(&singer_index) = visible.get(index) else {
+                return;
+            };
+            let _ = entity.update(cx, |this, cx| {
+                this.popup = None;
+                if let Some(singer) = this.singers.get(singer_index).cloned() {
+                    this.select_singer(singer, window, cx);
+                }
+            });
+        });
+        let on_dismiss = drop_down::on_dismiss(cx, |this: &mut Self| this.popup = None);
+        Some(drop_down::combo_list(window, bounds, items, selected, DROP_DOWN_MAX_HEIGHT, self.look, on_select, on_dismiss))
+    }
+
     fn render_popup(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
         let look = self.look;
         let style = PopupStyle { theme: look.theme, family: look.family };
         match self.popup.as_ref()? {
-            Popup::Singers => {
-                let bounds = self.combo_probe.get()?;
-                let query = self.singer_search.text.clone();
-                let visible: Vec<usize> = (0..self.singers.len()).filter(|&i| matches_search(&self.singers[i], &query)).collect();
-                let items: Vec<SharedString> = visible.iter().map(|&i| display_name(&self.singers[i]).into()).collect();
-                let selected_id = self.singer.as_ref().map(|s| s.id());
-                let selected = visible.iter().position(|&i| Some(self.singers[i].id()) == selected_id);
-                let entity = cx.entity().downgrade();
-                let on_select: Rc<dyn Fn(usize, &mut Window, &mut App)> = Rc::new(move |index, window, cx| {
-                    let Some(&singer_index) = visible.get(index) else {
-                        return;
-                    };
-                    let _ = entity.update(cx, |this, cx| {
-                        this.popup = None;
-                        if let Some(singer) = this.singers.get(singer_index).cloned() {
-                            this.select_singer(singer, window, cx);
-                        }
-                    });
-                });
-                let width = f32::from(bounds.size.width);
-                let list = div()
-                    .id("singer-drop-down")
-                    .max_h(px(DROP_DOWN_MAX_HEIGHT))
-                    .overflow_y_scroll()
-                    .child(combo_drop_down(&items, selected, width, &look, on_select));
-                Some(deferred(div().absolute().left(bounds.origin.x).top(bounds.bottom_left().y).child(list)).into_any_element())
-            }
+            Popup::Singers => None,
             Popup::SingerMenu { origin, highlighted } => {
                 let (origin, highlighted) = (*origin, *highlighted);
                 let (entries, items): (Vec<MenuEntry>, Vec<Option<SingerMenuItem>>) = self.singer_menu_entries().into_iter().unzip();
@@ -1615,9 +2209,9 @@ impl SingersDialog {
             Popup::OtoMenu { origin, highlighted } => {
                 let (origin, highlighted) = (*origin, *highlighted);
                 let (entries, items): (Vec<MenuEntry>, Vec<OtoMenuItem>) = self.oto_menu_entries().into_iter().unzip();
-                Some(self.menu_with_submenu(window, cx, entries, highlighted, origin, &style, move |this, index, _, window, cx| {
+                Some(self.menu_with_submenu(window, cx, entries, highlighted, origin, &style, move |this, index, sub_index, window, cx| {
                     if let Some(item) = items.get(index) {
-                        this.on_oto_menu(*item, window, cx);
+                        this.on_oto_menu(*item, sub_index, window, cx);
                     }
                 }))
             }
@@ -1703,12 +2297,15 @@ impl Render for SingersDialog {
         let top = self.render_top(left_width, right_width, window, cx);
         let tabs = self.render_tabs(window, cx);
         let popup = self.render_popup(window, cx);
+        let drop_down = self.drop_down(window, cx);
+        drop_down::sync(window, cx, drop_down);
         div()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                    this.commit_oto_edit(cx);
                     this.blur_inputs();
                     if this.popup.take().is_some() {
                         cx.notify();
@@ -1719,7 +2316,7 @@ impl Render for SingersDialog {
             .size_full()
             .bg(theme.background)
             .text_color(theme.foreground)
-            .font_family(look.family)
+            .ui_font(look.family)
             .text_size(px(FONT_SIZE))
             .flex()
             .flex_col()

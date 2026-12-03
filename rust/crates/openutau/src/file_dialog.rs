@@ -12,8 +12,21 @@ pub struct FileType {
     pub extensions: &'static [&'static str],
 }
 
+pub const PROJECT_FILES: FileType =
+    FileType { name: "Project Files", extensions: &["ustx", "vsqx", "ust", "mid", "midi", "ufdata", "musicxml", "svp"] };
+pub const USTX: FileType = FileType { name: "USTX", extensions: &["ustx"] };
+pub const VSQX: FileType = FileType { name: "VSQX", extensions: &["vsqx"] };
+pub const UST: FileType = FileType { name: "UST", extensions: &["ust"] };
+pub const MIDI: FileType = FileType { name: "MIDI", extensions: &["mid", "midi"] };
+pub const UFDATA: FileType = FileType { name: "UFDATA", extensions: &["ufdata"] };
+pub const MUSICXML: FileType = FileType { name: "MUSICXML", extensions: &["musicxml"] };
+pub const SVP: FileType = FileType { name: "SVP", extensions: &["svp"] };
+pub const AUDIO_FILES: FileType = FileType { name: "Audio Files", extensions: &["wav", "mp3", "ogg", "opus", "flac", "m4a"] };
+pub const DS: FileType = FileType { name: "DS", extensions: &["ds"] };
 pub const WAV: FileType = FileType { name: "WAV", extensions: &["wav"] };
 pub const ARCHIVE_FILES: FileType = FileType { name: "Archive File", extensions: &["zip", "rar", "uar", "vogeon", "oudep"] };
+pub const EXE: FileType = FileType { name: "EXE", extensions: &["exe"] };
+pub const EXPRESSION_GRAPH: FileType = FileType { name: "Expression Graph", extensions: &["ougraph"] };
 /// Avalonia's `FilePickerFileTypes.ImageAll`.
 pub const IMAGE_ALL: FileType = FileType { name: "All Images", extensions: &["png", "jpg", "jpeg", "gif", "bmp", "webp"] };
 
@@ -32,6 +45,26 @@ pub fn open_file(
         dialog = dialog.set_directory(directory);
     }
     async move { dialog.pick_file().await.map(|file| file.path().to_path_buf()) }
+}
+
+/// `FilePicker.OpenFiles`: several existing files, filtered by any one of `file_types`.
+pub fn open_files(
+    window: &Window,
+    title: &str,
+    directory: Option<&Path>,
+    file_types: &[&FileType],
+) -> impl Future<Output = Vec<PathBuf>> + 'static {
+    let mut dialog = rfd::AsyncFileDialog::new().set_title(title);
+    for file_type in file_types {
+        dialog = dialog.add_filter(file_type.name, file_type.extensions);
+    }
+    if let Ok(handle) = HasWindowHandle::window_handle(window) {
+        dialog = dialog.set_parent(&Parent(handle));
+    }
+    if let Some(directory) = directory.filter(|d| d.is_dir()) {
+        dialog = dialog.set_directory(directory);
+    }
+    async move { dialog.pick_files().await.unwrap_or_default().into_iter().map(|file| file.path().to_path_buf()).collect() }
 }
 
 /// Starts in `directory` when it exists, as `TryGetFolderFromPathAsync` falls back to the

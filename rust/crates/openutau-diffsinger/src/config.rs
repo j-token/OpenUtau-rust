@@ -236,14 +236,6 @@ fn scalar_text(value: &Value) -> Option<String> {
 }
 
 /// YamlDotNet's YAML 1.1 booleans.
-fn parse_bool(text: &str) -> Option<bool> {
-    match text.to_ascii_lowercase().as_str() {
-        "true" | "y" | "yes" | "on" => Some(true),
-        "false" | "n" | "no" | "off" => Some(false),
-        _ => None,
-    }
-}
-
 /// Typed reads of a mapping; a missing key keeps the default, a null clears an optional field.
 struct Fields<'a>(&'a Mapping);
 
@@ -287,7 +279,7 @@ impl Fields<'_> {
 
     fn boolean(&self, key: &str, target: &mut bool) -> anyhow::Result<()> {
         if let Some(text) = self.scalar(key)? {
-            *target = parse_bool(&text).ok_or_else(|| anyhow!("\"{key}\" is not a boolean: {text}"))?;
+            *target = openutau_core::util::yaml_bool::parse(&text).ok_or_else(|| anyhow!("\"{key}\" is not a boolean: {text}"))?;
         }
         Ok(())
     }

@@ -31,6 +31,11 @@ pub struct TextBox {
     pub placeholder: String,
     /// `AcceptsReturn` with `TextWrapping="Wrap"`: Shift+Enter and pasted text break lines.
     pub multiline: bool,
+    /// The top of a `Padding` the XAML sets on the box, like the 3 of `Padding="4,3"`;
+    /// `None` keeps the 1 of the app style.
+    pub padding_top: Option<f32>,
+    /// `TextAlignment="Right"` on a single line box this wide.
+    pub right_aligned_width: Option<f32>,
 }
 
 fn utf16_to_byte(text: &str, offset_utf16: usize) -> usize {
@@ -71,16 +76,36 @@ impl TextBox {
         normalized.chars().filter(|&c| !c.is_control() || (self.multiline && c == '\n')).collect()
     }
 
+    fn single_line_text_left(&self, window: &Window, look: &Look) -> f32 {
+        let left = BORDER + PADDING_X;
+        match self.right_aligned_width {
+            Some(width) => width - left - text_width(window, &self.text, FONT_SIZE, look.family),
+            None => left,
+        }
+    }
+
+    fn text_top(&self) -> f32 {
+        BORDER + self.padding_top.unwrap_or(PADDING_Y)
+    }
+
     pub fn select_all(&mut self) {
         self.anchor = 0;
         self.caret = self.text.len();
     }
 
-    fn selection(&self) -> (usize, usize) {
+    pub fn selection(&self) -> (usize, usize) {
         (self.caret.min(self.anchor), self.caret.max(self.anchor))
     }
 
-    fn replace_selection(&mut self, inserted: &str) {
+    pub fn caret(&self) -> usize {
+        self.caret
+    }
+
+    pub fn marked(&self) -> Option<Range<usize>> {
+        self.marked.clone()
+    }
+
+    pub fn replace_selection(&mut self, inserted: &str) {
         let (start, end) = self.selection();
         self.text.replace_range(start..end, inserted);
         self.caret = start + inserted.len();
@@ -96,7 +121,7 @@ impl TextBox {
         self.text[offset..].chars().next().map_or(offset, |c| offset + c.len_utf8())
     }
 
-    fn move_caret(&mut self, to: usize, extend: bool) {
+    pub fn move_caret(&mut self, to: usize, extend: bool) {
         self.caret = to;
         if !extend {
             self.anchor = to;
@@ -240,7 +265,7 @@ impl TextBox {
     /// Where the input method puts its candidate window: under the start of `range_utf16`.
     pub fn bounds_for_range_utf16(&self, range_utf16: Range<usize>, element: Bounds<Pixels>, window: &Window, look: &Look) -> Bounds<Pixels> {
         let start = self.byte_offset(range_utf16.start);
-        let x = BORDER + PADDING_X + text_width(window, &self.text[..start], FONT_SIZE, look.family);
+        let x = self.single_line_text_left(window, look) + text_width(window, &self.text[..start], FONT_SIZE, look.family);
         Bounds { origin: element.origin + point(px(x), px(0.0)), size: size(px(1.0), element.size.height) }
     }
 
@@ -255,7 +280,7 @@ impl TextBox {
     /// Places the caret at the character boundary nearest to `x`, relative to the box.
     pub fn click(&mut self, x: f32, window: &Window, look: &Look) {
         self.focused = true;
-        let target = x - BORDER - PADDING_X;
+        let target = x - self.single_line_text_left(window, look);
         let mut best = (0, f32::MAX);
         let boundaries = self.text.char_indices().map(|(i, _)| i).chain(std::iter::once(self.text.len()));
         for offset in boundaries {
@@ -316,7 +341,7 @@ impl TextBox {
     pub fn click_multiline(&mut self, x: f32, y: f32, width: f32, window: &Window, look: &Look) {
         self.focused = true;
         let lines = self.visual_lines(window, look, width);
-        let mut top = BORDER + PADDING_Y;
+        let mut top = self.text_top();
         let mut line = lines[lines.len() - 1].clone();
         for candidate in &lines {
             top += self.line_height(candidate);
@@ -345,7 +370,7 @@ impl TextBox {
         let (start, end) = self.selection();
         let text_left = BORDER + PADDING_X;
         let mut field = div().relative().size_full().bg(theme.background).overflow_hidden();
-        let mut top = BORDER + PADDING_Y;
+        let mut top = self.text_top();
         let lines = self.visual_lines(window, look, width);
         let caret_line = lines.iter().rposition(|line| line.start <= self.caret).unwrap_or(0);
         for (index, line) in lines.iter().enumerate() {
@@ -373,7 +398,7 @@ impl TextBox {
         field.child(border)
     }
 
-    /// A disabled box has the disabled colors of the combo box and never shows the caret.
+    /// A disabled box has the disabled background of the combo box and never shows the caret.
     pub fn render_enabled(&self, window: &Window, look: &Look, enabled: bool) -> Div {
         let theme = look.theme;
         if !enabled {
@@ -386,17 +411,17 @@ impl TextBox {
                 .child(
                     div()
                         .absolute()
-                        .left(px(BORDER + PADDING_X))
-                        .top(px(BORDER + PADDING_Y))
+                        .left(px(self.single_line_text_left(window, look)))
+                        .top(px(self.text_top()))
                         .child(label(self.text.clone(), FONT_SIZE, theme.foreground_disabled)),
                 )
-                .child(div().absolute().inset_0().border_1().border_color(disabled));
+                .child(div().absolute().inset_0().border_1().border_color(disabled_border(look)));
         }
         let width = |text: &str| text_width(window, text, FONT_SIZE, look.family);
         let (start, end) = self.selection();
-        let text_left = BORDER + PADDING_X;
-        let text_top = BORDER + PADDING_Y;
-        let line_top = CARET_INSET_Y;
+        let text_left = self.single_line_text_left(window, look);
+        let text_top = self.text_top();
+        let line_top = CARET_INSET_Y + self.padding_top.map_or(0.0, |top| top - PADDING_Y);
         let line_height = CONTROL_HEIGHT - 2.0 * CARET_INSET_Y;
         let mut field = div()
             .relative()
@@ -448,9 +473,36 @@ impl TextBox {
     }
 }
 
+/// Fluent's `TextControlBorderBrushDisabled`, the base color at 0x33. Avalonia's stroke lands
+/// half over the disabled background and half over the window, so the ref shows the mean of the
+/// two blends: #B9B9B9 in the light theme.
+fn disabled_border(look: &Look) -> gpui::Rgba {
+    let palette = &look.theme.palette;
+    blend_half_over(look.base(0.2), palette.background_disabled, palette.background)
+}
+
+fn blend_half_over(stroke: gpui::Rgba, inside_background: gpui::Rgba, outside_background: gpui::Rgba) -> gpui::Rgba {
+    let over = |under: gpui::Rgba| -> [f32; 3] {
+        let a = stroke.a;
+        [stroke.r * a + under.r * (1.0 - a), stroke.g * a + under.g * (1.0 - a), stroke.b * a + under.b * (1.0 - a)]
+    };
+    let (inside, outside) = (over(inside_background), over(outside_background));
+    gpui::Rgba { r: (inside[0] + outside[0]) / 2.0, g: (inside[1] + outside[1]) / 2.0, b: (inside[2] + outside[2]) / 2.0, a: 1.0 }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_disabled_box_in_the_light_theme_has_the_ref_border() {
+        let base_low = gpui::Rgba { r: 0.0, g: 0.0, b: 0.0, a: 0.2 };
+
+        let border = blend_half_over(base_low, gpui::rgb(0xD0D0D0), gpui::rgb(0xFFFFFF));
+
+        assert_eq!((border.r * 255.0).round() as u8, 0xB9);
+        assert_eq!((border.b * 255.0).round() as u8, 0xB9);
+    }
 
     #[test]
     fn typed_text_replaces_the_selection() {
