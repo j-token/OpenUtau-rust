@@ -1,0 +1,130 @@
+name: Rust Windows build
+
+# A rust-v<X.Y.Z> tag publishes a GitHub release with the installer and the portable zip.
+# Pull requests and manual runs only build and keep the files as workflow artifacts.
+on:
+  push:
+    tags:
+      - 'rust-v*'
+  pull_request:
+    paths:
+      - 'rust/**'
+      - '.github/workflows/rust-windows.yml'
+      - '.github/scripts/fetch-onnxruntime.py'
+  workflow_dispatch:
+
+concurrency:
+  group: rust-windows-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # From ort-sys 2.0.0-rc.14 build/download/dist.tsv (x86_64-pc-windows-msvc, directml).
+  # Update both when the `ort` version in rust/Cargo.lock changes.
+  ORT_DIST_URL: https://cdn.pyke.io/0/pyke:ort-rs/ms@1.31.0/x86_64-pc-windows-msvc+directml.tar.lzma2
+  ORT_DIST_SHA256: f99aaef23f12986abb05924c944d8433521263ad756b462df762a5a982c98405
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    runs-on: windows-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - id: version
+        shell: bash
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/rust-v* ]]; then
+            version="${GITHUB_REF#refs/tags/rust-v}"
+          else
+            workspace_version=$(sed -n 's/^version = "\(.*\)"/\1/p' rust/Cargo.toml | head -1)
+            version="$workspace_version-build.$GITHUB_RUN_NUMBER"
+          fi
+          echo "version=$version" | tee -a "$GITHUB_OUTPUT"
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+
+      - id: ort-cache
+        uses: actions/cache@v4
+        with:
+          path: rust/ort-lib
+          key: ort-lib-${{ env.ORT_DIST_SHA256 }}
+
+      - name: Fetch ONNX Runtime (DirectML)
+        if: steps.ort-cache.outputs.cache-hit != 'true'
+        run: python -I .github/scripts/fetch-onnxruntime.py "${{ env.ORT_DIST_URL }}" "${{ env.ORT_DIST_SHA256 }}" rust/ort-lib
+
+      - name: Build
+        working-directory: rust
+        run: cargo build --release --locked -p openutau
+
+      - name: Stage files
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force stage | Out-Null
+          Copy-Item rust/target/release/OpenUtau.exe stage/
+          Copy-Item rust/ort-lib/DirectML.dll stage/
+          Get-ChildItem stage
+
+      - name: Portable zip
+        shell: pwsh
+        run: Compress-Archive -Path stage/* -DestinationPath OpenUtau-rust-win-x64-portable.zip
+
+      - name: Get VC Redist
+        shell: pwsh
+        run: Invoke-WebRequest https://aka.ms/vs/17/release/vc_redist.x64.exe -OutFile vc_redist.x64.exe
+
+      - uses: repolevedavaj/install-nsis@v1
+        with:
+          nsis-version: '3.11'
+
+      - name: Installer
+        shell: pwsh
+        run: |
+          makensis `
+            "-DPRODUCT_VERSION=${{ steps.version.outputs.version }}" `
+            "-DSTAGE_DIR=$PWD\stage" `
+            "-DVC_REDIST=$PWD\vc_redist.x64.exe" `
+            "-DOUT_FILE=$PWD\OpenUtau-rust-win-x64-setup.exe" `
+            rust/installer/OpenUtau-rust.nsi
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: OpenUtau-rust-win-x64-setup
+          path: OpenUtau-rust-win-x64-setup.exe
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: OpenUtau-rust-win-x64-portable
+          path: OpenUtau-rust-win-x64-portable.zip
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/rust-v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          name: OpenUtau (Rust) ${{ needs.build.outputs.version }}
+          prerelease: true
+          files: |
+            OpenUtau-rust-win-x64-setup.exe
+            OpenUtau-rust-win-x64-portable.zip
+          body: |
+            ## 설치
+            - **OpenUtau-rust-win-x64-setup.exe**: 받아서 실행하면 설치됩니다. 시작 메뉴와 바탕 화면에 바로가기가 생기고, 데이터는 `문서\OpenUtau`에 저장됩니다.
+            - **OpenUtau-rust-win-x64-portable.zip**: 설치 없이 원하는 폴더에 풀고 `OpenUtau.exe`를 실행합니다. 데이터는 그 폴더에 저장됩니다. Visual C++ 재배포 패키지가 없는 PC라면 설치판을 쓰세요.
+
+            Windows 10/11 x64용입니다. 코드 서명이 없어 SmartScreen 경고가 뜨면 "추가 정보 → 실행"을 누르세요.
