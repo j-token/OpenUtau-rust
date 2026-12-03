@@ -17,3 +17,4 @@ once_cell.workspace = true
 uuid.workspace = true
 indexmap = { version = "2", features = ["serde"] }
 unicode-segmentation = "1"
+dirs = "5"

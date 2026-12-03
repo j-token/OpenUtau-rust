@@ -86,7 +86,8 @@ impl PathManager {
         }
         let app_dir = root_path.clone();
         let is_installed = app_dir.join("installed.txt").is_file();
-        let data_path = if is_installed { documents_dir(&home).join("OpenUtau") } else { app_dir };
+        let documents_data_path = documents_dir(&home).join("OpenUtau");
+        let data_path = choose_windows_data_path(is_installed, app_dir, documents_data_path);
         let home_path_is_ascii = is_ascii_text_elements(&data_path.to_string_lossy());
         PathManager {
             root_path,
@@ -235,9 +236,23 @@ fn home_dir() -> PathBuf {
         .unwrap_or_default()
 }
 
-/// .NET `SpecialFolder.Personal`. Without a shell API binding, the user's Documents folder is assumed.
+/// A portable copy that has not saved its own prefs.json yet takes over the data of an installed
+/// OpenUtau (C# or Rust), so settings, singers and resamplers carry over on the first run.
+fn choose_windows_data_path(is_installed: bool, app_dir: PathBuf, documents_data_path: PathBuf) -> PathBuf {
+    if is_installed {
+        return documents_data_path;
+    }
+    let has_own_prefs = app_dir.join("prefs.json").is_file();
+    let has_installed_prefs = documents_data_path.join("prefs.json").is_file();
+    if !has_own_prefs && has_installed_prefs {
+        return documents_data_path;
+    }
+    app_dir
+}
+
+/// .NET `SpecialFolder.Personal`, which follows a Documents folder moved to OneDrive or another drive.
 fn documents_dir(home: &Path) -> PathBuf {
-    home.join("Documents")
+    dirs::document_dir().unwrap_or_else(|| home.join("Documents"))
 }
 
 fn is_ascii_text_elements(text: &str) -> bool {
@@ -337,6 +352,59 @@ mod tests {
         let moved = paths("share/OpenUtau", "cache/OpenUtau").with_data_path(PathBuf::from("test-data"));
 
         assert_eq!(moved.cache_path, Path::new("cache/OpenUtau"));
+    }
+
+    struct TempDirs {
+        root: PathBuf,
+        app: PathBuf,
+        documents_data: PathBuf,
+    }
+
+    impl TempDirs {
+        fn new(name: &str) -> TempDirs {
+            let root = std::env::temp_dir().join(format!("ou-paths-{name}-{}", std::process::id()));
+            let app = root.join("app");
+            let documents_data = root.join("Documents").join("OpenUtau");
+            std::fs::create_dir_all(&app).unwrap();
+            std::fs::create_dir_all(&documents_data).unwrap();
+            TempDirs { root, app, documents_data }
+        }
+    }
+
+    impl Drop for TempDirs {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[test]
+    fn first_portable_run_uses_existing_openutau_data_in_documents() {
+        let dirs = TempDirs::new("first-run");
+        std::fs::write(dirs.documents_data.join("prefs.json"), "{}").unwrap();
+
+        let chosen = choose_windows_data_path(false, dirs.app.clone(), dirs.documents_data.clone());
+
+        assert_eq!(chosen, dirs.documents_data);
+    }
+
+    #[test]
+    fn portable_copy_with_its_own_prefs_keeps_its_folder() {
+        let dirs = TempDirs::new("own-prefs");
+        std::fs::write(dirs.documents_data.join("prefs.json"), "{}").unwrap();
+        std::fs::write(dirs.app.join("prefs.json"), "{}").unwrap();
+
+        let chosen = choose_windows_data_path(false, dirs.app.clone(), dirs.documents_data.clone());
+
+        assert_eq!(chosen, dirs.app);
+    }
+
+    #[test]
+    fn portable_copy_without_existing_openutau_data_uses_its_folder() {
+        let dirs = TempDirs::new("no-data");
+
+        let chosen = choose_windows_data_path(false, dirs.app.clone(), dirs.documents_data.clone());
+
+        assert_eq!(chosen, dirs.app);
     }
 
     #[test]
