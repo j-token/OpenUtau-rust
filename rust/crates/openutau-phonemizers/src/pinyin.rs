@@ -22,7 +22,7 @@ impl SortedTable {
         let mut line_starts = Vec::new();
         let mut start = 0;
         for line in text.split_inclusive('\n') {
-            if line.trim_end_matches('\n').is_empty() {
+            if line.trim_end_matches(['\r', '\n']).is_empty() {
                 start += line.len();
                 continue;
             }
@@ -34,14 +34,15 @@ impl SortedTable {
 
     fn line(&self, index: usize) -> (&'static str, &'static str) {
         let rest = &self.text[self.line_starts[index] as usize..];
-        let line = rest.split('\n').next().unwrap_or("");
+        // A Windows checkout with core.autocrlf embeds the data files with CRLF line ends.
+        let line = rest.split('\n').next().unwrap_or("").trim_end_matches('\r');
         line.split_once(':').unwrap_or((line, ""))
     }
 
     fn get(&self, key: &str) -> Option<&'static str> {
         let index = self.line_starts.binary_search_by(|&start| {
             let rest = &self.text[start as usize..];
-            let line_key = rest.split(['\n', ':']).next().unwrap_or("");
+            let line_key = rest.split(['\r', '\n', ':']).next().unwrap_or("");
             line_key.as_bytes().cmp(key.as_bytes())
         });
         index.ok().map(|i| self.line(i).1)
