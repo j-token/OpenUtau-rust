@@ -1,7 +1,9 @@
 name: Rust Windows build
 
-# A rust-v<X.Y.Z> tag publishes a GitHub release with the installer and the portable zip.
-# Pull requests and manual runs only build and keep the files as workflow artifacts.
+# A rust-v<X.Y.Z> tag, or a manual run with "release" checked, publishes a GitHub release with the
+# installer and the portable zip. A manual release takes its version from rust/Cargo.toml and
+# creates the rust-v<version> tag on the commit it built.
+# Pull requests and manual runs without "release" only build and keep the files as workflow artifacts.
 on:
   push:
     tags:
@@ -12,6 +14,11 @@ on:
       - '.github/workflows/rust-windows.yml'
       - '.github/scripts/fetch-onnxruntime.py'
   workflow_dispatch:
+    inputs:
+      release:
+        description: 'rust/Cargo.toml 버전으로 GitHub 릴리스 만들기'
+        type: boolean
+        default: true
 
 concurrency:
   group: rust-windows-${{ github.ref }}
@@ -34,11 +41,19 @@ jobs:
 
       - id: version
         shell: bash
+        env:
+          MANUAL_RELEASE: ${{ github.event_name == 'workflow_dispatch' && inputs.release }}
         run: |
+          workspace_version=$(sed -n 's/^version = "\(.*\)"/\1/p' rust/Cargo.toml | head -1)
           if [[ "$GITHUB_REF" == refs/tags/rust-v* ]]; then
             version="${GITHUB_REF#refs/tags/rust-v}"
+          elif [[ "$MANUAL_RELEASE" == "true" ]]; then
+            version="$workspace_version"
+            if git ls-remote --exit-code --tags origin "refs/tags/rust-v$version" > /dev/null; then
+              echo "::error::rust-v$version 태그가 이미 있습니다. rust/Cargo.toml의 [workspace.package] version을 올린 뒤 다시 실행하세요."
+              exit 1
+            fi
           else
-            workspace_version=$(sed -n 's/^version = "\(.*\)"/\1/p' rust/Cargo.toml | head -1)
             version="$workspace_version-build.$GITHUB_RUN_NUMBER"
           fi
           echo "version=$version" | tee -a "$GITHUB_OUTPUT"
@@ -106,7 +121,7 @@ jobs:
 
   release:
     needs: build
-    if: startsWith(github.ref, 'refs/tags/rust-v')
+    if: startsWith(github.ref, 'refs/tags/rust-v') || (github.event_name == 'workflow_dispatch' && inputs.release)
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -117,6 +132,8 @@ jobs:
 
       - uses: softprops/action-gh-release@v2
         with:
+          tag_name: rust-v${{ needs.build.outputs.version }}
+          target_commitish: ${{ github.sha }}
           name: OpenUtau (Rust) ${{ needs.build.outputs.version }}
           prerelease: true
           files: |
@@ -125,6 +142,6 @@ jobs:
           body: |
             ## 설치
             - **OpenUtau-rust-win-x64-setup.exe**: 받아서 실행하면 설치됩니다. 시작 메뉴와 바탕 화면에 바로가기가 생기고, 데이터는 `문서\OpenUtau`에 저장됩니다.
-            - **OpenUtau-rust-win-x64-portable.zip**: 설치 없이 원하는 폴더에 풀고 `OpenUtau.exe`를 실행합니다. 데이터는 그 폴더에 저장됩니다. Visual C++ 재배포 패키지가 없는 PC라면 설치판을 쓰세요.
+            - **OpenUtau-rust-win-x64-portable.zip**: 설치 없이 원하는 폴더에 풀고 `OpenUtau.exe`를 실행합니다. 데이터는 그 폴더에 저장됩니다. 단, 처음 실행할 때 `문서\OpenUtau`에 기존 OpenUtau 설정이 있으면 그 폴더의 설정·가수·리샘플러를 그대로 씁니다. Visual C++ 재배포 패키지가 없는 PC라면 설치판을 쓰세요.
 
             Windows 10/11 x64용입니다. 코드 서명이 없어 SmartScreen 경고가 뜨면 "추가 정보 → 실행"을 누르세요.
