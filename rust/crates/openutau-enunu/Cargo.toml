@@ -1,0 +1,29 @@
+[package]
+name = "openutau-enunu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+openutau-core = { path = "../openutau-core" }
+openutau-classic = { path = "../openutau-classic" }
+openutau-render = { path = "../openutau-render" }
+openutau-audio = { path = "../openutau-audio" }
+openutau-worldline = { path = "../openutau-worldline" }
+openutau-ml = { path = "../openutau-ml" }
+openutau-phonemizers = { path = "../openutau-phonemizers" }
+ort = "=2.0.0-rc.14"
+anyhow.workspace = true
+log.workspace = true
+parking_lot.workspace = true
+once_cell.workspace = true
+serde.workspace = true
+serde_yaml.workspace = true
+serde_json.workspace = true
+encoding_rs.workspace = true
+indexmap = "2"
+regex = "1"
+xxhash-rust = { version = "0.8", features = ["xxh64"] }
+
+[dev-dependencies]
+tempfile = "3"

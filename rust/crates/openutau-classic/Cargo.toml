@@ -1,0 +1,29 @@
+[package]
+name = "openutau-classic"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+openutau-core = { path = "../openutau-core" }
+anyhow.workspace = true
+log.workspace = true
+encoding_rs.workspace = true
+serde.workspace = true
+serde_yaml.workspace = true
+parking_lot.workspace = true
+once_cell.workspace = true
+indexmap = "2"
+regex = "1"
+notify = "8"
+zip = { version = "7", default-features = false, features = ["deflate"] }
+xxhash-rust = { version = "0.8", features = ["xxh32"] }
+unicode-normalization = "0.1"
+ignore = "0.4"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Time"] }
+
+[dev-dependencies]
+tempfile = "3"
+crc32fast = "1"

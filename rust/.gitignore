@@ -1,0 +1,4 @@
+/target
+/target-*
+# onnxruntime/DirectML binaries (ORT_LIB_LOCATION); not source, too large for git
+/ort-lib

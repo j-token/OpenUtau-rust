@@ -1,0 +1,19 @@
+[package]
+name = "openutau-expression-graph"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+openutau-core = { path = "../openutau-core" }
+openutau-doc = { path = "../openutau-doc", optional = true }
+serde.workspace = true
+serde_yaml.workspace = true
+thiserror.workspace = true
+log.workspace = true
+indexmap = { version = "2", features = ["serde"] }
+
+[features]
+default = ["doc"]
+# The document commands and graph files; the render pipeline evaluates graphs without them.
+doc = ["dep:openutau-doc"]

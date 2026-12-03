@@ -1,0 +1,10 @@
+[package]
+name = "openutau-doc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+openutau-core = { path = "../openutau-core" }
+anyhow.workspace = true
+log.workspace = true

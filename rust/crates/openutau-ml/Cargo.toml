@@ -1,0 +1,27 @@
+[package]
+name = "openutau-ml"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+openutau-core = { path = "../openutau-core" }
+openutau-classic = { path = "../openutau-classic" }
+openutau-audio = { path = "../openutau-audio" }
+openutau-worldline = { path = "../openutau-worldline" }
+openutau-render = { path = "../openutau-render" }
+anyhow.workspace = true
+log.workspace = true
+once_cell.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_yaml.workspace = true
+serde_json.workspace = true
+rayon = "1"
+realfft = "3.5"
+rand = "0.8"
+zip = { version = "9", default-features = false, features = ["deflate"] }
+ort = "=2.0.0-rc.14"
+
+[dev-dependencies]
+tempfile = "3"

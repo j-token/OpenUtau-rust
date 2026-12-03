@@ -1,0 +1,32 @@
+[package]
+name = "openutau-daw"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+openutau-core = { path = "../openutau-core" }
+openutau-doc = { path = "../openutau-doc" }
+openutau-audio = { path = "../openutau-audio" }
+openutau-render = { path = "../openutau-render" }
+serde.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
+log.workspace = true
+parking_lot.workspace = true
+uuid.workspace = true
+xxhash-rust = { version = "0.8", features = ["xxh64"] }
+ureq = { version = "3", default-features = false, features = ["native-tls"] }
+zip = { version = "7", default-features = false, features = ["deflate"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+tempfile = "3"
+base64 = "0.22"
