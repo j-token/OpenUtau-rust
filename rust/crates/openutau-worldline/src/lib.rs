@@ -33,6 +33,7 @@
 //! and `PhraseSynthV2` are in [`synth`], on audio the caller loads; `Analysis/GlottalRd.cs` and
 //! `Analysis/LfModel.cs` are in [`glottal`].
 
+mod analysis_cache;
 pub mod continuous_noise;
 pub mod effects;
 pub mod f0;

@@ -2,6 +2,7 @@
 //! (`SynthSegment`), the built-in resampler (`Resample`) and the Worldline-R phrase synthesis
 //! (`PhraseSynthV2`). The caller loads the audio, the .frq contour and the hnsep harmonic part.
 
+use crate::analysis_cache::{self, AnalysisKey, RegionAnalysis};
 use crate::glottal;
 use crate::{
     hn_analysis, resampler_auto_gain, world_analysis, world_synthesize,
@@ -211,24 +212,25 @@ impl Segment {
         }
 
         let sp_size = config.sp_size();
-        let (sp_env_src, ap_src, sp_env_harmonic_src, rd_src) = match &harmonic {
+        let key = AnalysisKey::new(config, &samples, harmonic.as_deref(), f0_src);
+        let analysis = analysis_cache::get_or_analyze(key, || match &harmonic {
             Some(harmonic) => {
                 // R1.1: ap from the separation's power ratio, and the harmonic half's own
                 // envelope (the input's envelope also carries its noise energy).
                 let features = hn_analysis(config, &samples, harmonic, f0_src);
                 let rd = rd_track(&features.sp_harmonic, f0_src, config);
-                (
-                    features.sp_env,
-                    features.ap,
-                    Some(features.sp_harmonic),
-                    Some(rd),
-                )
+                RegionAnalysis {
+                    sp_env: features.sp_env,
+                    ap: features.ap,
+                    sp_env_harmonic: Some(features.sp_harmonic),
+                    rd: Some(rd),
+                }
             }
             None => {
                 let (sp_env, ap) = world_analysis(config, &samples, f0_src);
-                (sp_env, ap, None, None)
+                RegionAnalysis { sp_env, ap, sp_env_harmonic: None, rd: None }
             }
-        };
+        });
 
         let (t_dst, stretch) = stretch_map(
             frame_ms,
@@ -265,7 +267,7 @@ impl Segment {
                 }
             })
             .collect();
-        let rd = rd_src.map_or_else(Vec::new, |rd_src| {
+        let rd = analysis.rd.as_ref().map_or_else(Vec::new, |rd_src| {
             let last = rd_src.len() - 1;
             t_dst
                 .iter()
@@ -283,11 +285,11 @@ impl Segment {
 
         Ok(Segment {
             f0,
-            sp_env: lerp_rows(&sp_env_src),
-            ap: lerp_rows(&ap_src),
+            sp_env: lerp_rows(&analysis.sp_env),
+            ap: lerp_rows(&analysis.ap),
             wav_max,
             offset_frac_ms,
-            sp_env_harmonic: sp_env_harmonic_src.as_deref().map(lerp_rows),
+            sp_env_harmonic: analysis.sp_env_harmonic.as_deref().map(lerp_rows),
             stretch,
             rd,
         })
