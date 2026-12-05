@@ -8,3 +8,5 @@ license.workspace = true
 anyhow.workspace = true
 log.workspace = true
 thiserror.workspace = true
+realfft = "3.5"
+rustfft = "6.4"

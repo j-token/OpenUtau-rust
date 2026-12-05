@@ -2,8 +2,9 @@
 //!
 //! Ported from OpenUtau's `cpp/worldline` together with its pinned dependencies: WORLD
 //! (`world.patch` applied), ttk592/spline (`spline.patch`), libpyin and libgvps. Floating point
-//! types, operation order, WORLD's Ooura FFT and its random generators are kept, so results
-//! match the C++ build to rounding.
+//! types, operation order and the random generators are kept, so results match the C++ build to
+//! rounding. WORLD's FFT plans run on realfft/rustfft instead of Ooura's routines, which agree to
+//! rounding (tested against them).
 //!
 //! Spectral data is row-major: frame i of a spectrogram or aperiodicity is
 //! `data[i * (fft_size / 2 + 1)..(i + 1) * (fft_size / 2 + 1)]`, as in the flat buffers the
