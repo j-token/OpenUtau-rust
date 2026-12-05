@@ -94,7 +94,9 @@ pub fn get_tension_coefficients1(value: i64, width: usize) -> Vec<f64> {
 /// `GetTensionCoefficients`: power gains per bin for tension `value` in [-100, 100].
 pub fn get_tension_coefficients(f0: f64, fs: i32, value: i64, width: usize, envelope: &mut [f64]) {
     envelope[..width].fill(1.0);
-    if f0 < 50.0 {
+    // At 0 every spline knot is 0, so the spline is 0 everywhere and exp gives exactly 1.
+    let is_neutral = value == 0 && f0.is_finite();
+    if f0 < 50.0 || is_neutral {
         return;
     }
     let v = value as f64 * 0.01;
