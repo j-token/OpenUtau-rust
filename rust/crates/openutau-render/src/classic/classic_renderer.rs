@@ -102,6 +102,10 @@ impl ClassicRenderer {
     }
 }
 
+fn uses_internal_wavtool(phrase: &RenderPhrase) -> bool {
+    matches!(phrase.wavtool.as_deref(), Some(NAME_CONVERGENCE | NAME_SIMPLE))
+}
+
 fn resample(item: &ResamplerItem) -> anyhow::Result<()> {
     let copies_source = !item.resampler.is_built_in();
     if copies_source {
@@ -161,10 +165,15 @@ impl Renderer for ClassicRenderer {
     }
 
     fn render(&self, phrase: &RenderPhrase, context: &RenderContext) -> anyhow::Result<RenderResult> {
-        match phrase.wavtool.as_deref() {
-            Some(NAME_CONVERGENCE | NAME_SIMPLE) => self.render_internal(phrase, context),
-            _ => self.render_external(phrase, context),
+        if uses_internal_wavtool(phrase) {
+            self.render_internal(phrase, context)
+        } else {
+            self.render_external(phrase, context)
         }
+    }
+
+    fn renders_concurrently(&self, phrase: &RenderPhrase) -> bool {
+        uses_internal_wavtool(phrase)
     }
 
     fn suggested_expressions(&self, _singer: Option<&SingerRef>, settings: &URenderSettings) -> Vec<UExpressionDescriptor> {

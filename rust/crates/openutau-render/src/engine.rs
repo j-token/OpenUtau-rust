@@ -2,7 +2,8 @@
 //! `Render/WaveformRefresh.cs`).
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -19,6 +20,12 @@ use crate::renderer::{
     CancellationToken, MessageCustomizableError, Progress, RenderContext, RenderEvents, RenderFailure, RenderPhraseEvents,
     NoResamplerError, NoWavtoolError, RenderRealCurveResult, ResamplerFailedError,
 };
+use crate::renderers::render_pool;
+
+struct PhraseRender {
+    rendered: anyhow::Result<Option<Vec<f32>>>,
+    published: Option<Vec<RealCurveUpdate>>,
+}
 
 /// `PlaybackManager.DecibelToVolume`: -24 dB and below is silence, and the bottom 8 dB fall off
 /// twice as fast.
@@ -324,52 +331,117 @@ impl RenderEngine {
 
         let total_phones = items.iter().map(|&(r, i)| requests[r].phrases[i].phones.len() as i32).sum();
         let progress = Progress::new(total_phones, self.events.clone());
+        let concurrent: Vec<usize> = (0..items.len())
+            .filter(|&k| {
+                let phrase = &requests[items[k].0].phrases[items[k].1];
+                phrase.renderer.renders_concurrently(phrase)
+            })
+            .collect();
+        let abandoned = AtomicBool::new(false);
+        let (sender, receiver) = mpsc::channel::<(usize, PhraseRender)>();
+
+        std::thread::scope(|scope| {
+            if !concurrent.is_empty() {
+                let (items, progress, abandoned) = (&items, &progress, &abandoned);
+                scope.spawn(move || {
+                    render_pool().scope_fifo(|pool| {
+                        for k in concurrent {
+                            let sender = sender.clone();
+                            pool.spawn_fifo(move |_| {
+                                let (r, i) = items[k];
+                                let outcome = if abandoned.load(Ordering::Relaxed) || token.is_cancelled() {
+                                    PhraseRender { rendered: Ok(None), published: None }
+                                } else {
+                                    self.render_phrase(requests[r], &requests[r].phrases[i], progress, token)
+                                };
+                                let _ = sender.send((k, outcome));
+                            });
+                        }
+                    });
+                });
+            }
+            let result = self.publish_in_order(requests, &items, &progress, token, planner, &receiver);
+            abandoned.store(true, Ordering::Relaxed);
+            result
+        })?;
+        progress.clear();
+        self.events.waveform_ready();
+        Ok(())
+    }
+
+    /// Renders one phrase: its samples (`None` when cancelled) and the real curves it reported.
+    fn render_phrase(&self, request: &RenderPartRequest, phrase: &Arc<RenderPhrase>, progress: &Progress, token: &CancellationToken) -> PhraseRender {
+        let published: Mutex<Option<Vec<RealCurveUpdate>>> = Mutex::new(None);
+        let rendered = {
+            let report = |results: &[RenderRealCurveResult]| {
+                let updates = real_curve::build_updates(request.part_position, phrase.position, phrase.hash, results);
+                if !updates.is_empty() {
+                    self.events.real_curves_updated(request.part, &updates);
+                    *published.lock() = Some(updates);
+                }
+            };
+            let phrase_events = phrase.renderer.supports_real_curve().then(|| RenderPhraseEvents::new(Some(Box::new(report))));
+            let context = RenderContext {
+                progress,
+                track_no: request.track_no,
+                cancellation: token,
+                is_pre_render: true,
+                events: &*self.events,
+                phrase_events: phrase_events.as_ref(),
+            };
+            let use_xsy = phrase.xsy.as_ref().is_some_and(|x| x.iter().any(|&v| v > 0.0));
+            if use_xsy {
+                self.render_xsy(phrase, &context, token)
+            } else {
+                phrase.renderer.render(phrase, &context).map(|result| (!token.is_cancelled()).then(|| result.samples.unwrap_or_default()))
+            }
+        };
+        PhraseRender { rendered, published: published.into_inner() }
+    }
+
+    /// Takes the phrases in `items` order, rendering here the ones the pool does not render and
+    /// waiting for the others on `receiver`, and publishes each to the planner and the events.
+    fn publish_in_order(
+        &self,
+        requests: &[&RenderPartRequest],
+        items: &[(usize, usize)],
+        progress: &Progress,
+        token: &CancellationToken,
+        planner: &MixPlanner,
+        receiver: &mpsc::Receiver<(usize, PhraseRender)>,
+    ) -> anyhow::Result<()> {
         // Only full-project passes keep the real curves trimmed to what was rendered; a partial
         // playback pass must not trim curves outside its window.
         let maintain_coverage = self.start_tick == 0 && self.end_tick.is_none();
         let mut coverage: HashMap<PartId, Vec<(i32, i32)>> = HashMap::new();
         let mut completed = vec![0usize; requests.len()];
         let mut waveform = WaveformRefresh::default();
+        let mut pooled: HashMap<usize, PhraseRender> = HashMap::new();
 
-        for (r, i) in items {
+        for (k, &(r, i)) in items.iter().enumerate() {
             if token.is_cancelled() {
                 break;
             }
             let request = requests[r];
             let phrase = &request.phrases[i];
-            let published: Mutex<Option<Vec<RealCurveUpdate>>> = Mutex::new(None);
-            let rendered = {
-                let report = |results: &[RenderRealCurveResult]| {
-                    let updates = real_curve::build_updates(request.part_position, phrase.position, phrase.hash, results);
-                    if !updates.is_empty() {
-                        self.events.real_curves_updated(request.part, &updates);
-                        *published.lock() = Some(updates);
+            let outcome = if phrase.renderer.renders_concurrently(phrase) {
+                loop {
+                    if let Some(outcome) = pooled.remove(&k) {
+                        break outcome;
                     }
-                };
-                let phrase_events = phrase.renderer.supports_real_curve().then(|| RenderPhraseEvents::new(Some(Box::new(report))));
-                let context = RenderContext {
-                    progress: &progress,
-                    track_no: request.track_no,
-                    cancellation: token,
-                    is_pre_render: true,
-                    events: &*self.events,
-                    phrase_events: phrase_events.as_ref(),
-                };
-                let use_xsy = phrase.xsy.as_ref().is_some_and(|x| x.iter().any(|&v| v > 0.0));
-                if use_xsy {
-                    self.render_xsy(phrase, &context, token)?
-                } else {
-                    let result = phrase.renderer.render(phrase, &context)?;
-                    (!token.is_cancelled()).then(|| result.samples.unwrap_or_default())
+                    let (done, outcome) = receiver.recv().expect("the pool renders every concurrent phrase");
+                    pooled.insert(done, outcome);
                 }
+            } else {
+                self.render_phrase(request, phrase, progress, token)
             };
-            let Some(samples) = rendered else {
+            let Some(samples) = outcome.rendered? else {
                 break;
             };
             planner.register_pcm(request.part, phrase.hash, request.phrase_offset_ms[i], request.phrase_estimated_length_ms[i], 1, samples);
             waveform.request(&*self.events);
 
-            let mut updates = published.into_inner();
+            let mut updates = outcome.published;
             if updates.is_none() && phrase.renderer.supports_real_curve() {
                 updates = Some(real_curve::load_phrase_updates(request.part_position, phrase)).filter(|u| !u.is_empty());
                 if let Some(updates) = &updates {
@@ -389,8 +461,6 @@ impl RenderEngine {
                 self.events.part_rendered(request.part);
             }
         }
-        progress.clear();
-        self.events.waveform_ready();
         Ok(())
     }
 

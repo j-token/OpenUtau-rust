@@ -254,6 +254,12 @@ pub trait Renderer: Send + Sync {
 
     fn render(&self, phrase: &RenderPhrase, context: &RenderContext) -> anyhow::Result<RenderResult>;
 
+    /// Whether the engine may render this phrase on the render pool while other phrases render.
+    /// Off for renderers that drive one external process, server or model session per phrase.
+    fn renders_concurrently(&self, _phrase: &RenderPhrase) -> bool {
+        false
+    }
+
     fn load_rendered_pitch(&self, _phrase: &RenderPhrase) -> Option<RenderPitchResult> {
         None
     }

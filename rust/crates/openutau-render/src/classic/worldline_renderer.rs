@@ -297,6 +297,10 @@ impl Renderer for WorldlineRenderer {
         })
     }
 
+    fn renders_concurrently(&self, _phrase: &RenderPhrase) -> bool {
+        self.version != WorldlineVersion::R2
+    }
+
     fn render(&self, phrase: &RenderPhrase, context: &RenderContext) -> anyhow::Result<RenderResult> {
         let shared = Arc::new(phrase.clone());
         let items = phrase.phones.iter().map(|phone| ResamplerItem::new(&shared, phone)).collect::<anyhow::Result<Vec<_>>>()?;
