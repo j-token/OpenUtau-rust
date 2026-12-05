@@ -140,6 +140,10 @@ jobs:
             OpenUtau-rust-win-x64-setup.exe
             OpenUtau-rust-win-x64-portable.zip
           body: |
+            ## 바뀐 점
+            - 이전 Windows 빌드에서 한자 가사를 병음·월어 병음으로 바꾸지 못하던 문제를 고쳤습니다.
+            - 기존 OpenUtau 설정을 그대로 불러옵니다. C#판 설정 파일은 덮어쓰지 않고, 처음 실행할 때 `prefs.json`을 `prefs-rust.json`으로, `notepresets.json`을 `notepresets-rust.json`으로 복사해 복사본만 씁니다.
+
             ## 설치
             - **OpenUtau-rust-win-x64-setup.exe**: 받아서 실행하면 설치됩니다. 시작 메뉴와 바탕 화면에 바로가기가 생기고, 데이터는 `문서\OpenUtau`에 저장됩니다.
             - **OpenUtau-rust-win-x64-portable.zip**: 설치 없이 원하는 폴더에 풀고 `OpenUtau.exe`를 실행합니다. 데이터는 그 폴더에 저장됩니다. 단, 처음 실행할 때 `문서\OpenUtau`에 기존 OpenUtau 설정이 있으면 그 폴더의 설정·가수·리샘플러를 그대로 씁니다. Visual C++ 재배포 패키지가 없는 PC라면 설치판을 쓰세요.
