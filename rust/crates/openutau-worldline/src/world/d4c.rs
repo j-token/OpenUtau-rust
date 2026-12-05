@@ -40,6 +40,8 @@ struct Workspace {
     static_group_delay: Vec<f64>,
     smoothed_group_delay: Vec<f64>,
     power_spectrum: Vec<f64>,
+    sort_keys: Vec<u64>,
+    sort_scratch: Vec<u64>,
 }
 
 impl Workspace {
@@ -60,6 +62,8 @@ impl Workspace {
             static_group_delay: vec![0.0; half],
             smoothed_group_delay: vec![0.0; half],
             power_spectrum: vec![0.0; fft_size.max(half)],
+            sort_keys: Vec::new(),
+            sort_scratch: Vec::new(),
         }
     }
 
@@ -277,7 +281,7 @@ impl Workspace {
                 let s = fft.spectrum[j];
                 power_spectrum[j] = s[0] * s[0] + s[1] * s[1];
             }
-            power_spectrum.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            sort_ascending(power_spectrum, &mut self.sort_keys, &mut self.sort_scratch);
             for j in 1..=half {
                 power_spectrum[j] += power_spectrum[j - 1];
             }
@@ -361,6 +365,43 @@ impl Workspace {
             power_spectrum[i] += power_spectrum[i - 1];
         }
         power_spectrum[boundary1] / power_spectrum[boundary2]
+    }
+}
+
+/// Sorts like WORLD's `std::sort` of the power spectrum. Power is never negative, and the bits of
+/// non-negative doubles order as the values do, so a radix sort of the bits gives the same array
+/// much faster. NaN or a sign bit falls back to a comparison sort.
+fn sort_ascending(values: &mut [f64], keys: &mut Vec<u64>, scratch: &mut Vec<u64>) {
+    if values.iter().any(|v| v.is_nan() || v.is_sign_negative()) {
+        values.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        return;
+    }
+    keys.clear();
+    keys.extend(values.iter().map(|v| v.to_bits()));
+    scratch.resize(keys.len(), 0);
+    for shift in (0..64).step_by(8) {
+        let mut counts = [0usize; 256];
+        for &key in keys.iter() {
+            counts[(key >> shift) as usize & 0xff] += 1;
+        }
+        if counts.iter().any(|&count| count == keys.len()) {
+            continue;
+        }
+        let mut offset = 0;
+        for count in counts.iter_mut() {
+            let bucket_size = *count;
+            *count = offset;
+            offset += bucket_size;
+        }
+        for &key in keys.iter() {
+            let bucket = &mut counts[(key >> shift) as usize & 0xff];
+            scratch[*bucket] = key;
+            *bucket += 1;
+        }
+        std::mem::swap(keys, scratch);
+    }
+    for (value, &key) in values.iter_mut().zip(keys.iter()) {
+        *value = f64::from_bits(key);
     }
 }
 
@@ -486,5 +527,38 @@ pub fn d4c(
         for v in row.iter_mut() {
             *v = 10.0f64.powf(*v / 20.0);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn comparison_sorted(values: &[f64]) -> Vec<f64> {
+        let mut sorted = values.to_vec();
+        sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        sorted
+    }
+
+    #[test]
+    fn radix_sort_of_power_matches_the_comparison_sort_bit_for_bit() {
+        let mut randn = Randn::new();
+        let mut values: Vec<f64> = (0..2049).map(|_| (randn.next() * 1e3).powi(2) * 10f64.powi(randn.next() as i32 * 20)).collect();
+        values.extend([0.0, 0.0, f64::INFINITY, 1e-300, 1e300, 5e-324]);
+        let expected = comparison_sorted(&values);
+
+        sort_ascending(&mut values, &mut Vec::new(), &mut Vec::new());
+
+        assert!(values.iter().zip(&expected).all(|(a, b)| a.to_bits() == b.to_bits()));
+    }
+
+    #[test]
+    fn negative_or_nan_values_fall_back_to_the_comparison_sort() {
+        let mut values = vec![3.0, -0.0, f64::NAN, 0.0, -2.0, 1.0];
+        let expected = comparison_sorted(&values);
+
+        sort_ascending(&mut values, &mut Vec::new(), &mut Vec::new());
+
+        assert!(values.iter().zip(&expected).all(|(a, b)| a.to_bits() == b.to_bits()));
     }
 }
